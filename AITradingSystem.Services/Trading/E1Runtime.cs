@@ -742,6 +742,45 @@ public sealed class E1Runtime
         }, ct);
     }
 
+    /// <summary>
+    /// Restart/reconcile can meet an outcome whose decision record is absent (external/legacy identity,
+    /// interrupted evidence write) or belongs to another symbol. Do not abort startup with a raw
+    /// LedgerConflictException: preserve the lifecycle by recording an explicit synthetic recovery
+    /// decision and pointing the outcome at it. This is evidence repair, not a trading permission.
+    /// </summary>
+    private async Task<OutcomeLedgerRecord> EnsureOutcomeDecisionLinkAsync(OutcomeLedgerRecord record, CancellationToken ct)
+    {
+        var decisionId = record.DecisionId;
+        if (string.IsNullOrWhiteSpace(decisionId)) return record;
+
+        var decisions = await _ledger.LoadDecisionsAsync(ct);
+        var linked = decisions.FirstOrDefault(d => string.Equals(d.DecisionId, decisionId, StringComparison.Ordinal));
+        if (linked != null && string.Equals(linked.Symbol, record.Symbol, StringComparison.Ordinal))
+            return record;
+
+        var recoveryId = $"{decisionId}:recovery:{record.Symbol}";
+        var recoveryExisting = decisions.FirstOrDefault(d => string.Equals(d.DecisionId, recoveryId, StringComparison.Ordinal));
+        if (recoveryExisting != null && string.Equals(recoveryExisting.Symbol, record.Symbol, StringComparison.Ordinal))
+            return record with { DecisionId = recoveryId };
+
+        var recovery = NewDecision(record.Symbol) with
+        {
+            DecisionId = recoveryId,
+            GateStage = "recovery",
+            ReasonCode = linked == null ? "missing_decision_link" : "mismatched_decision_link",
+            Outcome = DecisionOutcome.Error,
+            ReasonText = "E1 recovery: outcome decision link was missing or mismatched; synthetic decision created to preserve lifecycle evidence.",
+            AiDisposition = AiDisposition.NotInvoked,
+            LlmRole = string.Empty,
+            BucketKey = "recovery",
+            BucketLevel = "decision"
+        };
+        await _ledger.RecordDecisionAsync(recovery, ct);
+        TradeLog.Warn("E1-DECISION-LINK-RECOVERED", record.Symbol,
+            $"lifecycle={record.LifecycleId} decision={recoveryId} original_decision={decisionId} — создана recovery-связка для outcome");
+        return record with { DecisionId = recoveryId };
+    }
+
     private async Task RecordOutcomeAsync(OutcomeLedgerRecord record, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(record.LifecycleId) || string.IsNullOrWhiteSpace(record.EntryIntentId))
@@ -752,6 +791,7 @@ public sealed class E1Runtime
                 $"lifecycle='{record.LifecycleId}' entry_intent='{record.EntryIntentId}' — outcome без идентичности не записан");
             return;
         }
+        record = await EnsureOutcomeDecisionLinkAsync(record, ct);
         await _gate.WaitAsync(ct);
         try
         {

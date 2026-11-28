@@ -47,14 +47,14 @@ public sealed class JsonE1Ledger : IE1Ledger
 
     /// <summary>
     /// An open (unresolved) lifecycle is refined in place: protection attach/resolve, trailing replace,
-    /// partial fills, reconcile-open. Its identity is immutable, its evidence is not.
+    /// partial fills, reconcile-open. Its lifecycle identity (lifecycle/entry intent/symbol/side) is
+    /// immutable; a broken decision link may be repaired while the lifecycle is still unresolved.
     /// A resolved lifecycle (closed/no-fill/…) is final evidence and is never rewritten.
     /// </summary>
     private static bool MayReplaceOutcome(OutcomeLedgerRecord old, OutcomeLedgerRecord next) =>
         old.Status == OutcomeStatus.Unresolved
         && string.Equals(old.Symbol, next.Symbol, StringComparison.Ordinal)
         && string.Equals(old.EntryIntentId, next.EntryIntentId, StringComparison.Ordinal)
-        && string.Equals(old.DecisionId, next.DecisionId, StringComparison.Ordinal)
         && old.Side == next.Side;
 
     public Task<bool> RecordDecisionAsync(DecisionLedgerRecord record, CancellationToken ct = default) =>
