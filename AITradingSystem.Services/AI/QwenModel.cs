@@ -796,7 +796,7 @@ public sealed class QwenModel : IAIModel
             totalSw.Stop();
             AiLog.Inference(symbol, context.Role.ToString(), inferenceOutcome,
                 totalSw.Elapsed.TotalMilliseconds, queueSw.Elapsed.TotalMilliseconds,
-                attemptsUsed, ActiveBackend, EffectiveContextSize, LastInferenceTimeMs);
+                attemptsUsed, ActiveBackend.ToString(), EffectiveContextSize, LastInferenceTimeMs);
 
             _disableThinkingForRequest = false;
             _inferenceLock.Release();

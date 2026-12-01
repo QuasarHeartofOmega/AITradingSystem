@@ -928,14 +928,34 @@ public static class TradeLog
     public static void Info(string code, string? symbol, string detail) =>
         Write(LogEventLevel.Information, code, symbol, detail, null);
 
-    public static void Warn(string code, string? symbol, string detail, Exception? ex = null, string? gateKey = null)
+    public static void Warn(string code, string? symbol, string detail, Exception? ex = null,
+        string? gateKey = null, string? gatePayload = null)
     {
-        if (gateKey is not null && !LogGate.Pass(gateKey, detail, out _)) return;
-        Write(LogEventLevel.Warning, code, symbol, detail, ex);
+        // Phase 10: залипший алерт повторяется по экспоненциальному расписанию (repeats/escalation).
+        // gatePayload — структурное состояние без тикающих чисел (цена/возраст), иначе dedup не работает.
+        if (gateKey is null)
+        {
+            Write(LogEventLevel.Warning, code, symbol, detail, ex);
+            return;
+        }
+
+        if (!LogGate.PassAlert(gateKey, gatePayload ?? detail, out var repeats, out var escalation)) return;
+
+        Write(LogEventLevel.Warning, code, symbol, detail + ExchangeLog.AlertTag(repeats, escalation), ex);
     }
 
-    public static void Error(string code, string? symbol, string detail, Exception? ex = null) =>
-        Write(LogEventLevel.Error, code, symbol, detail, ex);
+    public static void Error(string code, string? symbol, string detail, Exception? ex = null, string? gateKey = null)
+    {
+        if (gateKey is null)
+        {
+            Write(LogEventLevel.Error, code, symbol, detail, ex);
+            return;
+        }
+
+        if (!LogGate.PassAlert(gateKey, detail, out var repeats, out var escalation)) return;
+
+        Write(LogEventLevel.Error, code, symbol, detail + ExchangeLog.AlertTag(repeats, escalation), ex);
+    }
 
     public static void Critical(string code, string? symbol, string detail, Exception? ex = null) =>
         Write(LogEventLevel.Fatal, code, symbol, detail, ex);
