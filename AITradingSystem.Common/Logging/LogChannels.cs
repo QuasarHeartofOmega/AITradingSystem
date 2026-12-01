@@ -659,11 +659,49 @@ public static class TradeLog
     /// <summary>
     /// P0.3a шаг 3: символ молчит после повторных recovery-циклов — длительность карантина растёт
     /// экспоненциально, оператору нужен явный сигнал вместо бесконечных одинаковых циклов.
+    /// P0.3a шаг 5: алерт несёт накопленные секунды карантина и следующий шаг эскалации (park),
+    /// поэтому повтор не выглядит как то же самое сообщение по кругу.
     /// </summary>
-    public static void DataQuarantineEscalated(string symbol, string reason, int streak, double durationSeconds)
+    public static void DataQuarantineEscalated(string symbol, string reason, int streak, double durationSeconds,
+        double totalQuarantinedSeconds, string nextAction)
     {
-        Ch.Error("DATA-QUARANTINE-ESCALATED symbol={Symbol} streak={Streak} duration_s={Duration} entries_allowed=false — {Reason}; требуется внимание оператора: повторные recovery не вернули стрим",
-            symbol, streak, LogOptions.N(durationSeconds), reason);
+        Ch.Error("DATA-QUARANTINE-ESCALATED symbol={Symbol} streak={Streak} duration_s={Duration} quarantined_total_s={Total} entries_allowed=false — {Reason}; требуется внимание оператора: повторные recovery не вернули стрим; next={Next}",
+            symbol, streak, LogOptions.N(durationSeconds), LogOptions.N(totalQuarantinedSeconds), reason, nextAction);
+    }
+
+    /// <summary>
+    /// P0.3a шаг 5: терминальная изоляция символа. Recovery-цикл и подписка остановлены,
+    /// входы запрещены до явной команды оператора — одинаковый цикл quarantine/lift больше не повторяется.
+    /// Пишется один раз на эпизод изоляции.
+    /// </summary>
+    public static void DataSymbolParked(string symbol, string reason, int streak, double quarantinedSeconds, int parkStreak)
+    {
+        var key = "data-symbol-parked:" + symbol;
+        if (!LogGate.Pass(key, reason, out var repeats)) return;
+
+        Ch.Error("DATA-SYMBOL-PARKED symbol={Symbol} streak={Streak}/{ParkStreak} quarantined_total_s={Total} entries_allowed=false{Repeats} — {Reason}; подписка снята, recovery остановлен; возврат только командой оператора (Resume)",
+            symbol, streak, parkStreak, LogOptions.N(quarantinedSeconds), ExchangeLog.Repeats(repeats), reason);
+    }
+
+    /// <summary>P0.3a шаг 5: оператор вернул изолированный символ в восстановление (это не разрешение входа).</summary>
+    public static void DataSymbolResumed(string symbol, string previousReason, double parkedSeconds, bool entriesAllowed)
+    {
+        Ch.Warning("DATA-SYMBOL-RESUMED symbol={Symbol} parked_s={Parked} entries_allowed={EntriesAllowed} — команда оператора; предыдущая причина: {Reason}; требуется REST-прогрев и live-подтверждение kline+depth",
+            symbol, LogOptions.N(parkedSeconds), entriesAllowed, previousReason);
+    }
+
+    /// <summary>
+    /// P0.3a шаг 5: бюджет принудительных реконнектов общего сокета исчерпан —
+    /// эскалация уходит в per-symbol карантин/изоляцию, здоровые пары не теряют доставку.
+    /// </summary>
+    public static void DataReconnectBudgetExhausted(string symbol, string reason, int used, int limit, DateTime? retryAfterUtc)
+    {
+        var key = "data-reconnect-budget:" + symbol;
+        var detail = $"{used}/{limit}:{reason}";
+        if (!LogGate.Pass(key, detail, out var repeats)) return;
+
+        Ch.Warning("DATA-RECONNECT-BUDGET-EXHAUSTED symbol={Symbol} used={Used}/{Limit} retry_after={Retry}{Repeats} — общий реконнект не выполняется, эскалация идёт в карантин/изоляцию символа: {Reason}",
+            symbol, used, limit, retryAfterUtc?.ToString("O") ?? "disabled", ExchangeLog.Repeats(repeats), reason);
     }
 
     public static void DataQuarantineLifted(string symbol, string reason, bool entriesAllowed)

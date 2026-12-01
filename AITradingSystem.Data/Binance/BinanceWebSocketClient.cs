@@ -230,6 +230,109 @@ public sealed class BinanceWebSocketClient : IBinanceWebSocketClient
         ExchangeLog.WebSocket("resubscribe", $"{string.Join("/", streams)}");
     }
 
+    /// <summary>
+    /// P0.3a шаг 5: снять подписку на стримы символа (UNSUBSCRIBE) и убрать их из набора URL-стримов,
+    /// чтобы последующий реконнект общего сокета не подписывал изолированный символ заново.
+    /// Соединение и стримы остальных пар не затрагиваются — здоровые пары не теряют доставку.
+    /// </summary>
+    public async Task UnsubscribeAsync(IEnumerable<string> symbols, string interval, CancellationToken ct = default)
+    {
+        var streams = BuildStreams(symbols, interval).ToArray();
+        if (streams.Length == 0)
+            return;
+
+        // Набор URL-стримов обновляем даже при закрытом сокете: следующий реконнект не должен
+        // вернуть изолированный символ в подписку.
+        RemoveMarketStreams(streams);
+
+        var ws = _ws;
+        if (ws is not { State: WebSocketState.Open })
+        {
+            ExchangeLog.WebSocket("unsubscribe отложен", $"сокет не подключён, стримы сняты с URL: {string.Join("/", streams)}");
+            return;
+        }
+
+        await _sendLock.WaitAsync(ct);
+        try
+        {
+            await SendControlFrameAsync(ws, "UNSUBSCRIBE", streams, ct);
+        }
+        finally
+        {
+            _sendLock.Release();
+        }
+
+        ExchangeLog.WebSocket("unsubscribe", $"{string.Join("/", streams)}");
+    }
+
+    /// <summary>
+    /// P0.3a шаг 5: вернуть стримы символа в подписку (SUBSCRIBE) и в набор URL-стримов.
+    /// Используется только по явной команде оператора после изоляции; успех запроса не означает live —
+    /// delivering подтверждают реальные сообщения обоих стримов в MarketAnalyzer.
+    /// </summary>
+    public async Task SubscribeAsync(IEnumerable<string> symbols, string interval, CancellationToken ct = default)
+    {
+        var streams = BuildStreams(symbols, interval).ToArray();
+        if (streams.Length == 0)
+            return;
+
+        AddMarketStreams(streams);
+
+        var ws = _ws;
+        if (ws is not { State: WebSocketState.Open })
+        {
+            ExchangeLog.WebSocket("subscribe отложен", $"сокет не подключён, стримы добавлены в URL: {string.Join("/", streams)}");
+            return;
+        }
+
+        await _sendLock.WaitAsync(ct);
+        try
+        {
+            await SendControlFrameAsync(ws, "SUBSCRIBE", streams, ct);
+        }
+        finally
+        {
+            _sendLock.Release();
+        }
+
+        ExchangeLog.WebSocket("subscribe", $"{string.Join("/", streams)}");
+    }
+
+    private void RemoveMarketStreams(string[] streams)
+    {
+        var set = new HashSet<string>(streams, StringComparer.OrdinalIgnoreCase);
+        _marketStreams = _marketStreams.Where(s => !set.Contains(s)).ToArray();
+        foreach (var stream in streams)
+            GetOrCreateStreamStats(stream).Subscribed = false;
+        RebuildMarketStreamUrl();
+    }
+
+    private void AddMarketStreams(string[] streams)
+    {
+        var known = new HashSet<string>(_marketStreams, StringComparer.OrdinalIgnoreCase);
+        var merged = _marketStreams.ToList();
+        foreach (var stream in streams)
+        {
+            if (known.Add(stream))
+                merged.Add(stream);
+        }
+
+        _marketStreams = merged.ToArray();
+        RebuildMarketStreamUrl();
+    }
+
+    /// <summary>
+    /// P0.3a шаг 5: URL комбинированного стрима всегда отражает актуальный набор подписок —
+    /// иначе реконнект вернул бы изолированный символ обратно и цикл молчания начался заново.
+    /// </summary>
+    private void RebuildMarketStreamUrl()
+    {
+        if (_streamUrl is null || _marketStreams.Length == 0)
+            return;
+
+        _streamUrl = $"{_config.MarketStreamBaseUrl}?streams={string.Join("/", _marketStreams)}";
+    }
+
     private async Task<int> SendControlFrameAsync(ClientWebSocket ws, string method, string[] streams, CancellationToken ct)
     {
         var id = Interlocked.Increment(ref _subscribeRequestId);

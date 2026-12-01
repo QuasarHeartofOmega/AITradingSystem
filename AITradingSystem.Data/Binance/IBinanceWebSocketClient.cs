@@ -60,6 +60,18 @@ public interface IBinanceWebSocketClient : IAsyncDisposable
     Task ResubscribeAsync(IEnumerable<string> symbols, string interval, CancellationToken ct = default);
 
     /// <summary>
+    /// P0.3a шаг 5: снять подписку на стримы символа без разрыва соединения и убрать их из URL-набора,
+    /// чтобы реконнект общего сокета не возвращал изолированный (parked) символ в подписку.
+    /// </summary>
+    Task UnsubscribeAsync(IEnumerable<string> symbols, string interval, CancellationToken ct = default);
+
+    /// <summary>
+    /// P0.3a шаг 5: вернуть стримы символа в подписку (команда оператора после изоляции).
+    /// Успех SUBSCRIBE не подтверждает live: это делают только реальные сообщения kline и depth.
+    /// </summary>
+    Task SubscribeAsync(IEnumerable<string> symbols, string interval, CancellationToken ct = default);
+
+    /// <summary>
     /// P0.3: принудительный реконнект только рыночного сокета (user-data socket не затрагивается).
     /// Вызывает OnDisconnected/OnReconnected, чтобы движок заново прошёл REST-прогрев и подтверждение live.
     /// </summary>

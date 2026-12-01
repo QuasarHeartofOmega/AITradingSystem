@@ -42,8 +42,23 @@
                 </DataTemplate></DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn>
             </DataGrid.Columns>
         </DataGrid>
-        <TextBlock Text="External / ручные позиции (Phase 1.7)" FontSize="18" FontWeight="Bold" Margin="0,0,0,6"/>
-        <TextBlock Text="{Binding ExternalStatusText}" Foreground="#FFC107" TextWrapping="Wrap" Margin="0,0,0,8"/>
+        <TextBlock Text="Изолированные пары (P0.3a)" FontSize="18" FontWeight="Bold" Margin="0,0,0,6"/>
+        <TextBlock Text="{Binding ParkedStatusText}" Foreground="#FF7043" TextWrapping="Wrap" Margin="0,0,0,8"/>
+        <DataGrid ItemsSource="{Binding ParkedSymbols}" AutoGenerateColumns="False" IsReadOnly="True" MaxHeight="180" Margin="0,0,0,15">
+            <DataGrid.Columns>
+                <DataGridTextColumn Header="Символ" Binding="{Binding Symbol}" Width="110"/>
+                <DataGridTextColumn Header="Карантинов подряд" Binding="{Binding Streak}" Width="140"/>
+                <DataGridTextColumn Header="В изоляции, мин" Binding="{Binding ParkedMinutes, StringFormat={}{0:0.0}}" Width="130"/>
+                <DataGridTextColumn Header="Карантин суммарно, мин" Binding="{Binding QuarantinedMinutes, StringFormat={}{0:0.0}}" Width="170"/>
+                <DataGridTextColumn Header="Изолирован UTC" Binding="{Binding ParkedSinceUtc, StringFormat={}{0:yyyy-MM-dd HH:mm:ss}}" Width="160"/>
+                <DataGridTextColumn Header="Причина" Binding="{Binding Reason}" Width="320"/>
+                <DataGridTemplateColumn Header="Действие" Width="120"><DataGridTemplateColumn.CellTemplate><DataTemplate>
+                    <Button Content="Вернуть" ToolTip="P0.3a: команда оператора — вернуть подписку и recovery; вход не разрешается автоматически"
+                            Command="{Binding DataContext.ResumeParkedSymbolCommand, RelativeSource={RelativeSource AncestorType=UserControl}}" CommandParameter="{Binding Symbol}"/>
+                </DataTemplate></DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn>
+            </DataGrid.Columns>
+        </DataGrid>
+        <TextBlock Text="External / ручные позиции (Phase 1.7)" FontSize="18" FontWeight="Bold" Margin="0,0,0,6"/>        <TextBlock Text="{Binding ExternalStatusText}" Foreground="#FFC107" TextWrapping="Wrap" Margin="0,0,0,8"/>
         <DataGrid ItemsSource="{Binding ExternalCandidates}" AutoGenerateColumns="False" IsReadOnly="False" MaxHeight="220" Margin="0,0,0,15">
             <DataGrid.Columns>
                 <DataGridTextColumn Header="Символ" Binding="{Binding Symbol}" Width="100" IsReadOnly="True"/>

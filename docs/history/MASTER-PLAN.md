@@ -209,7 +209,7 @@
 | P0.6a prompt roles | `[partial]` | Код ролей есть; inference-трасса не подтверждена |
 | P0.8 transport/liveness | `[partial]` | Hard deadlines есть; orphan/watchdog/soak не подтверждены |
 | P0.9 exit lifecycle | `[code]`/`[accept]` | Durable pending identity, terminal resolver, dust-review, metrics; Demo acceptance обязательна |
-| P0.3a quarantine isolation | `[code]`/`[accept]` | Per-stream diagnostics, dual freshness, backoff/single-flight, metrics; Demo acceptance обязательна |
+| P0.3a quarantine isolation | `[code]`/`[accept]` | Per-stream diagnostics, dual freshness, backoff/single-flight, метрики (шаги 1–4) + терминальная изоляция (park), бюджет общего reconnect, операторский возврат (шаг 5, 2026-12-02); Demo acceptance обязательна |
 
 ## K. E1 шаг 1: ledger contracts/storage
 
@@ -381,13 +381,29 @@ ENJ/DASH recovery вызывает repeated resubscribe/reconnect и затра�
 - `[accept]` Lookup истории недоступен → entries frozen, alert; после восстановления состояние разрешено.
 - `[accept]` Manual close после уже исполненного SL не создаёт новый sell-order.
 
-### 1.3 P0.3a acceptance
+### 1.3 P0.3a isolation/backoff (шаг 14, 2026-12-02)
 
-- `[accept]` Собрать per-stream диагностику ENJ/DASH: kline/depth counters, last payload, subscribe ids/ack.
-- `[accept]` Healthy пары не теряют freshness из-за quarantine одного символа.
+Шаги 1–4 (per-stream диагностика, раздельная свежесть kline/depth, backoff карантина + single-flight reconnect, метрики/итоговый `entries_allowed`) были внесены ранее. Шаг 5 закрывает то, что они не закрывали: **backoff с потолком не прекращает цикл** — после `MarketDataQuarantineMaxSeconds` одинаковая последовательность «карантин → lift → REST → resubscribe → reconnect → карантин» повторялась бы вечно, а несколько молчащих пар (ENJ/STRAX/DASH в baseline 28–29.11) вместе рвали общий сокет каждый cooldown.
+
+- `[code]` **Терминальная изоляция (park).** `MarketAnalyzer.Park/IsParked/TryResumeParked/GetParkedSymbols/GetIsolationSnapshot`: при серии карантинов ≥ `Trading:MarketDataQuarantineParkStreak` (дефолт 5, валидация [3;50]) символ изолируется: подписка снимается, recovery-цикл по нему останавливается, `IsDataFresh` возвращает `parked:{reason}`, входы запрещены. Ни истечение срока, ни живой тик, ни реконнект не выводят символ из изоляции — только команда оператора. Серия и накопленные секунды карантина эпизода видны в снимке изоляции.
+- `[code]` **Подписка действительно снимается.** `BinanceWebSocketClient.UnsubscribeAsync/SubscribeAsync` (+ интерфейс): UNSUBSCRIBE/SUBSCRIBE по символу без разрыва сокета, набор URL-стримов и `_streamUrl` пересобираются, поэтому последующий реконнект **не возвращает** изолированную пару в подписку. Отказ UNSUBSCRIBE не отменяет изоляцию состояния (`DATA-SYMBOL-UNSUBSCRIBE-FAILED`).
+- `[code]` **Бюджет общего reconnect.** `MarketReconnectBudget` (скользящее окно 1 ч, `Trading:MarketDataReconnectMaxPerHour`, дефолт 6, валидация [0;60], 0 = принудительный реконнект запрещён) поверх существующих cooldown+jitter+single-flight. Исчерпан → `DATA-RECONNECT-BUDGET-EXHAUSTED`, эскалация идёт в карантин/изоляцию символа, а не в новый разрыв сокета; причина карантина получает суффикс `:reconnect-budget-exhausted`.
+- `[code]` **Эскалация не повторяется одинаково.** `DATA-QUARANTINE-ESCALATED` несёт `quarantined_total_s` и `next=park-after-N-more`; финал эпизода — однократный `DATA-SYMBOL-PARKED` (Error) с указанием, что возврат возможен только командой оператора.
+- `[code]` **Здоровые пары не платят за молчащую.** Изолированный символ пропускается в `OnWebSocketDisconnected`/`OnWebSocketReconnected`, в циклах expiry-lift/протухания/pending-recovery и в очереди data-гейта; `TryResumeAfterReconnect` для здоровых пар с непрерывной сеткой сохранён (шаг 3).
+- `[code]` **Операторский возврат.** `TradingEngine.ParkedSymbols`/`OnParkedSymbolsChanged`/`ResumeParkedSymbolAsync` + вкладка «Торговля»: список изолированных пар (серия, минуты изоляции, суммарный карантин, причина) и кнопка «Вернуть» с подтверждением. Возврат обнуляет серию, возвращает подписку и ставит символ на REST-прогрев; `DATA-SYMBOL-RESUMED` пишет `entries_allowed=false` — вход разрешится только после live-подтверждения kline+depth.
+- `[code]` **Метрики.** `symbol parks` (в т.ч. по символам), `operator resumes`, `reconnect budget skips` в METRICS-сводке рядом с существующими cycles/causes/kept/reloads/streak/escalations.
+- `[code]` **Регрессионные контракты** `MarketDataIntegrityTests`: терминальность park (expiry/тик/reconnect не возвращают), возврат оператором ≠ разрешение входа, изоляция ENJ/STRAX/DASH не стоит свежести DOGE/XRP/BNB, скользящий бюджет и нулевой бюджет, валидация конфига, метрики. **Не запускались** (сборки/тесты в этом шаге запрещены).
+- `[code]` Механизм посимвольный, а не список «плохих» пар: он одинаково покрывает ENJ/STRAX/DASH и любую другую пару активного universe; причины молчания по-прежнему фиксируются `DATA-STREAM-DIAG`.
+
+**Осталось `[accept]` (Demo/fault-injection, не этот шаг):**
+
+- `[accept]` Собрать per-stream диагностику ENJ/STRAX/DASH: kline/depth counters, last payload, subscribe ids/ack — и назвать причину молчания по фактам, а не по предположению.
+- `[accept]` Healthy пары не теряют freshness из-за quarantine/изоляции одного символа (замер kept/reloads и stale-blocks по здоровым парам).
 - `[accept]` Quarantine expiry → REST reload → live confirmation обоих стримов; entries запрещены на всём пути.
-- `[accept]` Persistent silent symbol → exponential backoff + operator alert, без бесконечного одинакового цикла.
-- `[accept]` Общий reconnect single-flight/cooldown/jitter; healthy progress preserved.
+- `[accept]` Persistent silent symbol → backoff → park → операторский алерт; в логе нет бесконечного одинакового цикла, а `DATA-SYMBOL-PARKED` появляется один раз на эпизод.
+- `[accept]` Общий reconnect single-flight/cooldown/jitter **и бюджет**: при трёх молчащих парах число принудительных реконнектов за час не превышает лимит, healthy progress preserved.
+- `[accept]` Операторский возврат из UI: подписка возвращается, вход не разрешается до live-подтверждения; повторное молчание снова доходит до изоляции.
+- `[accept]` Restart с изолированной парой: изоляция сейчас in-memory (после рестарта эпизод начинается заново с полным бюджетом) — подтвердить приемлемость или вынести в durable-state отдельной задачей.
 
 ### 1.4 Остальные P0 runtime
 
@@ -929,15 +945,15 @@ LLM вне критического пути; её польза измерена
 
 ## Ближайший исполнимый порядок
 
-Обновлено 2026-12-02 (шаг 13): Blocker 8 закрыт в коде; следующий исполнимый шаг — изоляция WS-recovery (P0.3a), затем телеметрия/шапка прогона и повторный soak на замороженной версии.
+Обновлено 2026-12-02 (шаг 14): P0.3a закрыт в коде (шаг 5 — терминальная изоляция молчащей пары, бюджет общего reconnect, операторский возврат); следующий исполнимый шаг — телеметрия/шапка прогона и повторный soak на замороженной версии. Runtime-приёмка P0.3a остаётся обязательной.
 
 1. ~~**Phase 1.5 / Blocker 5:** идемпотентность закрытия в глубину~~ — `[code]`; повторных продаж 28–29.11 не наблюдалось, но Demo-регрессия остаётся в fault-injection.
 2. ~~**Phase 1 / P0.9:**~~ — закрыт решением заказчика; исторические регрессии перенесены в Phase 3.1.
 3. ~~**Phase 1.6:** формулы индикаторов~~ — `[code]`; эталонная сверка и версия в логах/E1 остаются `[accept]`/`[todo]` (2.6).
 4. ~~**Phase 1.7 / Blocker 7:** external Confirm/OCO/risk/kill-switch~~ — `[code]` + частичный `[runtime]`; **не закрыт** из-за Blocker 8.
 5. ~~**Blocker 8 / Phases 1.7 + 2.3/2.4:** chunked `myTrades` ≤24 ч, canonical external identity/recovery, outcome validation/repair, evidence replay, concurrent snapshot, запрет re-adoption после terminal close~~ — `[code]` 2026-12-02 (шаг 13); fault-injection/Demo-сверка остаются `[accept]`.
-6. **Phase 1.3 / P0.3a:** per-stream isolation/backoff для ENJ/STRAX/DASH; здоровые пары не теряют freshness; operator escalation без бесконечного одинакового цикла. ← **следующий исполнимый шаг**.
-7. **Phases 2.6 + 3.1 + 10:** build/config/formula/gate run-шапка, resource heartbeat, dedup шумных алертов, сбор E1 JSONL/state и отдельного `ai` inference-канала; ротация под soak.
+6. ~~**Phase 1.3 / P0.3a:** per-stream isolation/backoff для ENJ/STRAX/DASH; здоровые пары не теряют freshness; operator escalation без бесконечного одинакового цикла~~ — `[code]` 2026-12-02 (шаг 14): park после `MarketDataQuarantineParkStreak`, снятие подписки из URL-набора, скользящий бюджет общего reconnect, однократный `DATA-SYMBOL-PARKED`, операторский возврат из UI; Demo/fault-injection приёмка остаётся `[accept]` (§1.3).
+7. **Phases 2.6 + 3.1 + 10:** build/config/formula/gate run-шапка, resource heartbeat, dedup шумных алертов, сбор E1 JSONL/state и отдельного `ai` inference-канала; ротация под soak. ← **следующий исполнимый шаг**.
 8. **Повторный soak (Phase 3.1) на замороженной версии:** ≥24 ч непрерывно, цель 48–72 ч с пересечением 00:00 UTC + fault-injection 2–4 ч, включая сценарии Blocker 8, WS, дрейф часов, рестарт с позицией, гонку OCO, dust, 429, ручное вмешательство. Конфиг/формулы/backend не менять посреди прогона.
 9. **Анализ soak → E1/E0 acceptance:** unresolved=0, evidence replayed, один terminal outcome, validated fees/net R, память/latency в пределах; сверка индикаторов с эталонами. Только после этого formal close Phase 2/3.
 10. **Phase 7 + 7.1:** бюджет LLM-veto по фактической latency и отчёт «цена/польза Shadow»; late-veto и liquidity/data rejects не смешивать.

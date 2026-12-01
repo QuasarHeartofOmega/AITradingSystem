@@ -403,6 +403,22 @@ public sealed class MetricsCollector : IRestRateLimitMetrics
     public void RecordMarketDataReconnectKept() { lock (_lock) MarketDataReconnectKept++; }
     public void RecordMarketDataReconnectReload() { lock (_lock) MarketDataReconnectReloads++; }
 
+    /// <summary>P0.3a шаг 5: терминальная изоляция символа (park) и возврат по команде оператора.</summary>
+    public long MarketDataSymbolParks { get; private set; }
+    public long MarketDataOperatorResumes { get; private set; }
+    public long MarketDataReconnectBudgetSkips { get; private set; }
+    public ConcurrentDictionary<string, long> MarketDataParksBySymbol { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public void RecordMarketDataSymbolParked(string symbol)
+    {
+        lock (_lock) MarketDataSymbolParks++;
+        if (!string.IsNullOrWhiteSpace(symbol))
+            MarketDataParksBySymbol.AddOrUpdate(symbol, 1, (_, v) => v + 1);
+    }
+
+    public void RecordMarketDataOperatorResume() { lock (_lock) MarketDataOperatorResumes++; }
+    public void RecordMarketDataReconnectBudgetSkip() { lock (_lock) MarketDataReconnectBudgetSkips++; }
+
     /// <summary>Recovery-цикл символа завершён: live-подтверждением (success) или карантином (failure).</summary>
     public void RecordMarketDataRecoveryCycle(string symbol, bool success)
     {
@@ -685,6 +701,8 @@ public sealed class MetricsCollector : IRestRateLimitMetrics
                $"resubscribes {MarketDataResubscribes}, reconnect requests {MarketDataReconnectRequests}, " +
                $"quarantines {MarketDataQuarantines} (lifts {MarketDataQuarantineLifts}, max streak {MarketDataQuarantineMaxStreak}, escalations {MarketDataQuarantineEscalations}, served {MarketDataQuarantinedSeconds:F0}s), " +
                $"reconnect kept {MarketDataReconnectKept}/reloads {MarketDataReconnectReloads}, " +
+               $"reconnect budget skips {MarketDataReconnectBudgetSkips}, " +
+               $"symbol parks {MarketDataSymbolParks} (operator resumes {MarketDataOperatorResumes}, by symbol [{FormatCounts(MarketDataParksBySymbol)}]), " +
                $"reconnect causes [{FormatCounts(MarketDataReconnectCauses)}], " +
                $"recovery cycles [{FormatRecoveryCycles()}], " +
                $"REST weight {RestUsedWeight}/{RestWeightLimit} (max {RestMaxUsedWeight}), " +

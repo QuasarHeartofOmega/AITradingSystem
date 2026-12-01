@@ -67,6 +67,12 @@ public sealed class TradingEngine : IAsyncDisposable
     /// <summary>P0.3: причина ухода символа в восстановление и момент начала ожидания живого WS-тика.</summary>
     private readonly ConcurrentDictionary<string, string> _marketDataRecoveryReason = new(StringComparer.OrdinalIgnoreCase);
     private DateTime _lastMarketDataForcedReconnectUtc = DateTime.MinValue;
+    /// <summary>
+    /// P0.3a шаг 5: скользящий бюджет принудительных реконнектов общего рыночного сокета.
+    /// Cooldown ограничивает частоту, бюджет — количество: несколько молчащих пар не имеют права
+    /// бесконечно рвать сокет, по которому идут здоровые пары.
+    /// </summary>
+    private readonly MarketReconnectBudget _marketReconnectBudget;
     private TimeSpan MarketDataLiveConfirmWindow => TimeSpan.FromSeconds(_config.Trading.MarketDataLiveConfirmSeconds);
     private readonly TimeSpan _candleInterval;
     private int RequiredClosedCandles => Math.Min(200, _config.Trading.HistoryCandlesCount);
@@ -260,6 +266,7 @@ public sealed class TradingEngine : IAsyncDisposable
         _externalPositions = externalPositions ?? throw new ArgumentNullException(nameof(externalPositions));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _accountSnapshots = new AccountSnapshotService(_config.Trading, _restClient, _wsClient, _positionManager, _externalPositions);
+        _marketReconnectBudget = new MarketReconnectBudget(_config.Trading.MarketDataReconnectMaxPerHour);
         _externalPositions.Configure(
             AdoptExternalCandidateAsync, ApplyExternalBalanceDeltaAsync, ReleaseExternalPositionCoreAsync,
             symbol => GetAtrAbsolute(symbol));
@@ -2833,6 +2840,10 @@ public sealed class TradingEngine : IAsyncDisposable
 
         foreach (var symbol in _activeSymbols)
         {
+            // P0.3a шаг 5: изолированный символ не возвращается в recovery сам — только командой оператора.
+            if (_marketAnalyzer.IsParked(symbol, out _))
+                continue;
+
             _marketAnalyzer.MarkRecoveryRequired(symbol, "ws-disconnected");
             EnqueueMarketDataRecovery(symbol, "ws-disconnected", immediate: true);
         }
@@ -2857,6 +2868,11 @@ public sealed class TradingEngine : IAsyncDisposable
         var reloaded = 0;
         foreach (var symbol in _activeSymbols)
         {
+            // P0.3a шаг 5: изолированный символ не подписан и не прогревается — здоровые пары
+            // не платят за него REST-перезагрузкой при каждом реконнекте.
+            if (_marketAnalyzer.IsParked(symbol, out _))
+                continue;
+
             if (_marketAnalyzer.TryResumeAfterReconnect(symbol, DateTime.UtcNow, _candleInterval, MarketDataLiveConfirmWindow))
             {
                 kept++;
@@ -2899,6 +2915,13 @@ public sealed class TradingEngine : IAsyncDisposable
         // 0. Карантин истёк — символ возвращается в восстановление (не сразу в торговлю).
         foreach (var symbol in _activeSymbols)
         {
+            // P0.3a шаг 5: изоляция терминальна для эпизода — expiry-lift по ней не работает.
+            if (_marketAnalyzer.IsParked(symbol, out _))
+            {
+                ForgetRecovery(symbol);
+                continue;
+            }
+
             if (_marketAnalyzer.TryLiftExpiredQuarantine(symbol, now))
                 EnqueueMarketDataRecovery(symbol, "quarantine-expired", immediate: true);
 
@@ -2933,6 +2956,9 @@ public sealed class TradingEngine : IAsyncDisposable
         // 2. Протухание: REST лечит только историю; awaiting-live-tick лечится resubscribe/reconnect.
         foreach (var symbol in _activeSymbols)
         {
+            if (_marketAnalyzer.IsParked(symbol, out _))
+                continue;
+
             if (_marketAnalyzer.IsQuarantined(symbol, now, out _))
                 continue;
 
@@ -2959,6 +2985,12 @@ public sealed class TradingEngine : IAsyncDisposable
             ct.ThrowIfCancellationRequested();
             if (_nextMarketDataRecoveryAttemptUtc.TryGetValue(symbol, out var next) && next > DateTime.UtcNow)
                 continue;
+
+            if (_marketAnalyzer.IsParked(symbol, out _))
+            {
+                ForgetRecovery(symbol);
+                continue;
+            }
 
             if (_marketAnalyzer.IsQuarantined(symbol, DateTime.UtcNow, out _))
             {
@@ -3068,6 +3100,13 @@ public sealed class TradingEngine : IAsyncDisposable
 
         var attempts = _marketAnalyzer.GetResubscribeAttempts(symbol);
 
+        // P0.3a шаг 5: изолированный символ не участвует в эскалации — цикл по нему уже остановлен.
+        if (_marketAnalyzer.IsParked(symbol, out _))
+        {
+            ForgetRecovery(symbol);
+            return;
+        }
+
         if (attempts < cfg.MarketDataMaxResubscribeAttempts)
         {
             try
@@ -3090,9 +3129,23 @@ public sealed class TradingEngine : IAsyncDisposable
 
         // P0.3a шаг 3: cooldown + jitter против синхронных reconnect-штормов;
         // single-flight самого разрыва сокета — внутри WS-клиента.
+        // P0.3a шаг 5: плюс скользящий бюджет на час — иначе ENJ/STRAX/DASH вместе рвут общий сокет
+        // каждый cooldown и здоровые пары бесконечно теряют стакан/прогрев.
         var baseCooldown = cfg.MarketDataReconnectCooldownSeconds;
         var cooldown = TimeSpan.FromSeconds(baseCooldown + Random.Shared.Next(0, Math.Max(1, baseCooldown / 4)));
-        if (DateTime.UtcNow - _lastMarketDataForcedReconnectUtc >= cooldown)
+        var cooldownPassed = DateTime.UtcNow - _lastMarketDataForcedReconnectUtc >= cooldown;
+        var budgetAcquired = false;
+        if (cooldownPassed)
+        {
+            budgetAcquired = _marketReconnectBudget.TryAcquire(DateTime.UtcNow, out var used, out var retryAfter);
+            if (!budgetAcquired)
+            {
+                _metrics.RecordMarketDataReconnectBudgetSkip();
+                TradeLog.DataReconnectBudgetExhausted(symbol, reason, used, _marketReconnectBudget.Limit, retryAfter);
+            }
+        }
+
+        if (cooldownPassed && budgetAcquired)
         {
             _lastMarketDataForcedReconnectUtc = DateTime.UtcNow;
             try
@@ -3111,7 +3164,7 @@ public sealed class TradingEngine : IAsyncDisposable
             }
         }
 
-        // Реконнект уже был недавно или не удался — символ карантинирован, цикл по нему остановлен.
+        // Реконнект уже был недавно, запрещён бюджетом или не удался — символ карантинирован.
         // P0.3a: в причину карантина попадает и то, какой стрим молчал — иначе 30 одинаковых циклов
         // quarantine/lift не объясняют, что именно не доставляется по символу.
         // P0.3a шаг 3: persistently silent символ получает экспоненциальный backoff карантина
@@ -3121,17 +3174,101 @@ public sealed class TradingEngine : IAsyncDisposable
             cfg.MarketDataQuarantineSeconds * Math.Pow(2, streakBefore),
             cfg.MarketDataQuarantineMaxSeconds);
         var quarantine = TimeSpan.FromSeconds(backoffSeconds);
-        var quarantineReason = $"no-live-tick:{reason}:silent-{silentTarget}";
+        var quarantineReason = $"no-live-tick:{reason}:silent-{silentTarget}"
+            + (cooldownPassed && !budgetAcquired ? ":reconnect-budget-exhausted" : string.Empty);
         var streak = _marketAnalyzer.Quarantine(symbol, quarantineReason, DateTime.UtcNow, quarantine);
         _metrics.RecordMarketDataQuarantine(streak);
         _metrics.RecordMarketDataRecoveryCycle(symbol, success: false);
+
+        // P0.3a шаг 5: backoff с потолком не прекращает цикл — после потолка одинаковые
+        // quarantine → lift → REST → resubscribe → reconnect повторяются вечно.
+        // Достигнут порог серии — терминальная изоляция: подписка снята, recovery остановлен,
+        // возврат только командой оператора. Это и есть «эскалация без бесконечного одинакового цикла».
+        if (streak >= cfg.MarketDataQuarantineParkStreak)
+        {
+            await ParkSymbolAsync(symbol, quarantineReason, ct);
+            return;
+        }
+
         TradeLog.DataQuarantine(symbol, quarantineReason, quarantine.TotalSeconds);
         if (streak >= QuarantineEscalationStreak)
         {
+            var isolation = _marketAnalyzer.GetIsolationSnapshot(symbol);
+            var nextAction = $"park-after-{Math.Max(0, cfg.MarketDataQuarantineParkStreak - streak)}-more";
             _metrics.RecordMarketDataQuarantineEscalation();
-            TradeLog.DataQuarantineEscalated(symbol, quarantineReason, streak, quarantine.TotalSeconds);
+            TradeLog.DataQuarantineEscalated(
+                symbol, quarantineReason, streak, quarantine.TotalSeconds,
+                isolation.QuarantinedSeconds + quarantine.TotalSeconds, nextAction);
         }
         ForgetRecovery(symbol);
+    }
+
+    /// <summary>
+    /// P0.3a шаг 5: терминальная изоляция молчащего символа. Подписка снимается (в т.ч. из URL-набора,
+    /// чтобы реконнект не вернул её), recovery-цикл по символу останавливается, входы остаются запрещены.
+    /// Здоровые пары больше не платят за этот символ ни reconnect'ом, ни REST-перезагрузкой.
+    /// </summary>
+    private async Task ParkSymbolAsync(string symbol, string reason, CancellationToken ct)
+    {
+        var (parkStreak, quarantinedSeconds) = _marketAnalyzer.Park(symbol, reason, DateTime.UtcNow);
+        ForgetRecovery(symbol);
+
+        try
+        {
+            await _wsClient.UnsubscribeAsync(new[] { symbol }, _config.Trading.CandleInterval, ct);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            // Изоляция состояния важнее успеха UNSUBSCRIBE: символ уже исключён из recovery/входов,
+            // а следующий реконнект не подпишет его — URL-набор обновляется и при закрытом сокете.
+            TradeLog.Warn("DATA-SYMBOL-UNSUBSCRIBE-FAILED", symbol,
+                "снять подписку изолированного символа не удалось; recovery по нему всё равно остановлен", ex);
+        }
+
+        _metrics.RecordMarketDataSymbolParked(symbol);
+        TradeLog.DataSymbolParked(symbol, reason, parkStreak, quarantinedSeconds, _config.Trading.MarketDataQuarantineParkStreak);
+        OnParkedSymbolsChanged?.Invoke();
+    }
+
+    /// <summary>P0.3a шаг 5: изолированные символы — для операторского UI/алертов.</summary>
+    public IReadOnlyList<SymbolIsolationSnapshot> ParkedSymbols =>
+        _marketAnalyzer.GetParkedSymbols()
+            .Select(_marketAnalyzer.GetIsolationSnapshot)
+            .ToList();
+
+    /// <summary>P0.3a шаг 5: состав изолированных символов изменился (park или команда оператора).</summary>
+    public event Action? OnParkedSymbolsChanged;
+
+    /// <summary>
+    /// P0.3a шаг 5: явная команда оператора — вернуть изолированный символ в контур восстановления.
+    /// Подписка возвращается, серия карантинов обнуляется, но входы остаются запрещены до REST-прогрева
+    /// и live-подтверждения kline+depth. Без команды оператора символ сам не возвращается.
+    /// </summary>
+    public async Task<bool> ResumeParkedSymbolAsync(string symbol, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(symbol))
+            return false;
+
+        if (!_marketAnalyzer.TryResumeParked(symbol, DateTime.UtcNow, out var previousReason, out var parkedSeconds))
+            return false;
+
+        try
+        {
+            await _wsClient.SubscribeAsync(new[] { symbol }, _config.Trading.CandleInterval, ct);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            TradeLog.Warn("DATA-SYMBOL-SUBSCRIBE-FAILED", symbol,
+                "вернуть подписку изолированного символа не удалось; recovery попробует после реконнекта", ex);
+        }
+
+        _metrics.RecordMarketDataOperatorResume();
+        TradeLog.DataSymbolResumed(symbol, previousReason, parkedSeconds, entriesAllowed: false);
+        EnqueueMarketDataRecovery(symbol, "operator-resume", immediate: true);
+        OnParkedSymbolsChanged?.Invoke();
+        return true;
     }
 
     /// <summary>
@@ -3229,9 +3366,11 @@ public sealed class TradingEngine : IAsyncDisposable
         TradeLog.Rejected(symbol, "market-data", $"[{stage}] данные непригодны: {reason}; вход заблокирован");
 
         // P0.3: карантин не лечится новым REST-прогревом; awaiting-live-tick обслуживает эскалация.
+        // P0.3a шаг 5: изолированный символ не ставится в очередь восстановления — только команда оператора.
         if (reason is not "no-book" and not "stale-book"
             && !reason.StartsWith("awaiting-live-tick", StringComparison.Ordinal)
-            && !reason.StartsWith("quarantined", StringComparison.Ordinal))
+            && !reason.StartsWith("quarantined", StringComparison.Ordinal)
+            && !reason.StartsWith("parked", StringComparison.Ordinal))
             EnqueueMarketDataRecovery(symbol, reason);
 
         return false;

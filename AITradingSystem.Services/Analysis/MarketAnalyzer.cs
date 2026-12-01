@@ -42,6 +42,14 @@ public sealed class MarketAnalyzer
         public bool QuarantineLiftUnreported;
         public string? QuarantineLiftReason;
 
+        // P0.3a шаг 5: терминальная изоляция. Backoff с потолком не прекращает цикл —
+        // после потолка одинаковые карантин/lift повторяются вечно. Park останавливает recovery
+        // по символу до явной команды оператора; входы при этом остаются запрещены.
+        public bool Parked;
+        public DateTime ParkedSinceUtc;
+        public string? ParkReason;
+        public double IsolationQuarantinedSeconds;
+
         public SymbolState(string symbol)
         {
             Calculator = new IndicatorCalculator(symbol);
@@ -88,6 +96,12 @@ public sealed class MarketAnalyzer
             state.LastKlineUtc = receivedAtUtc;
         else
             state.LastOrderBookUtc = receivedAtUtc;
+
+        // P0.3a шаг 5: изолированный символ не возвращается в торговлю сам.
+        // Факты доставки продолжаем фиксировать (оператору видно, что стрим ожил),
+        // но live-подтверждение, снятие карантина и сброс серии делает только команда оператора.
+        if (state.Parked)
+            return;
 
         if (state.LiveTickPending
             && state.LastKlineUtc != default && state.LastKlineUtc >= state.LiveWaitStartedUtc
@@ -206,6 +220,108 @@ public sealed class MarketAnalyzer
         }
     }
 
+    /// <summary>
+    /// P0.3a шаг 5: терминальная изоляция символа после серии карантинов без live-подтверждения.
+    /// Recovery-цикл по символу останавливается (подписку снимает вызывающий), входы запрещены,
+    /// возврат — только <see cref="TryResumeParked"/> по команде оператора.
+    /// Возвращает серию карантинов и суммарные секунды карантина этого эпизода изоляции.
+    /// </summary>
+    public (int Streak, double QuarantinedSeconds) Park(string symbol, string reason, DateTime nowUtc)
+    {
+        var state = GetState(symbol);
+        lock (state.Gate)
+        {
+            if (state.QuarantinedSinceUtc != default && state.QuarantinedUntilUtc != default)
+                state.IsolationQuarantinedSeconds += Math.Max(0d, (nowUtc - state.QuarantinedSinceUtc).TotalSeconds);
+
+            state.Parked = true;
+            state.ParkedSinceUtc = nowUtc;
+            state.ParkReason = reason;
+            state.QuarantinedUntilUtc = default;
+            state.QuarantineReason = null;
+            state.QuarantineLiftUnreported = false;
+            state.LiveTickPending = false;
+            state.LiveTickDeadlineUtc = default;
+            state.LiveConfirmationUnreported = false;
+            state.ResubscribeAttempts = 0;
+            state.RecoveryRequired = true;
+            state.RecoveryReason = "parked:" + reason;
+
+            _logger.LogError(
+                "DATA-SYMBOL-PARK {Symbol}: {Reason}; recovery остановлен, входы запрещены до команды оператора",
+                symbol, reason);
+            return (state.QuarantineStreak, state.IsolationQuarantinedSeconds);
+        }
+    }
+
+    /// <summary>P0.3a шаг 5: символ изолирован — recovery по нему не запускается, входы запрещены.</summary>
+    public bool IsParked(string symbol, out string reason)
+    {
+        var state = GetState(symbol);
+        lock (state.Gate)
+        {
+            reason = state.Parked ? state.ParkReason ?? "persistent-silence" : string.Empty;
+            return state.Parked;
+        }
+    }
+
+    /// <summary>P0.3a шаг 5: список изолированных символов для операторского алерта/UI.</summary>
+    public IReadOnlyList<string> GetParkedSymbols() =>
+        _symbols.Where(kv => { lock (kv.Value.Gate) return kv.Value.Parked; })
+            .Select(kv => kv.Key)
+            .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+    /// <summary>P0.3a шаг 5: снимок изоляции символа (серия, park, суммарные секунды карантина эпизода).</summary>
+    public SymbolIsolationSnapshot GetIsolationSnapshot(string symbol)
+    {
+        var state = GetState(symbol);
+        lock (state.Gate)
+        {
+            return new SymbolIsolationSnapshot(
+                symbol,
+                state.QuarantineStreak,
+                state.Parked,
+                state.Parked ? state.ParkedSinceUtc : null,
+                state.ParkReason,
+                state.IsolationQuarantinedSeconds,
+                state.QuarantinedUntilUtc == default ? null : state.QuarantinedUntilUtc);
+        }
+    }
+
+    /// <summary>
+    /// P0.3a шаг 5: явная команда оператора — вернуть изолированный символ в контур восстановления.
+    /// Это НЕ разрешение входа: символ проходит REST-прогрев и live-подтверждение обоих стримов заново,
+    /// серия карантинов обнуляется, чтобы новый эпизод имел полный бюджет эскалации.
+    /// </summary>
+    public bool TryResumeParked(string symbol, DateTime nowUtc, out string previousReason, out double parkedSeconds)
+    {
+        var state = GetState(symbol);
+        lock (state.Gate)
+        {
+            previousReason = state.ParkReason ?? string.Empty;
+            parkedSeconds = state.Parked ? Math.Max(0d, (nowUtc - state.ParkedSinceUtc).TotalSeconds) : 0d;
+            if (!state.Parked)
+                return false;
+
+            state.Parked = false;
+            state.ParkedSinceUtc = default;
+            state.ParkReason = null;
+            state.IsolationQuarantinedSeconds = 0d;
+            state.QuarantineStreak = 0;
+            state.QuarantinedUntilUtc = default;
+            state.QuarantineReason = null;
+            state.QuarantineLiftUnreported = false;
+            state.ResubscribeAttempts = 0;
+            state.LiveTickPending = false;
+            state.LiveTickDeadlineUtc = default;
+            state.LiveConfirmationUnreported = false;
+            state.RecoveryRequired = true;
+            state.RecoveryReason = "operator-resume";
+            return true;
+        }
+    }
+
     public bool IsQuarantined(string symbol, DateTime nowUtc, out string reason)
     {
         var state = GetState(symbol);
@@ -227,10 +343,11 @@ public sealed class MarketAnalyzer
         var state = GetState(symbol);
         lock (state.Gate)
         {
-            if (state.QuarantinedUntilUtc == default || nowUtc < state.QuarantinedUntilUtc)
+            if (state.QuarantinedUntilUtc == default || nowUtc < state.QuarantinedUntilUtc || state.Parked)
                 return false;
 
             state.LastQuarantineServedSeconds = Math.Max(0d, (nowUtc - state.QuarantinedSinceUtc).TotalSeconds);
+            state.IsolationQuarantinedSeconds += state.LastQuarantineServedSeconds;
             state.QuarantineLiftUnreported = true;
             state.QuarantineLiftReason = state.QuarantineReason ?? "quarantine";
             state.QuarantinedUntilUtc = default;
@@ -269,6 +386,9 @@ public sealed class MarketAnalyzer
         var state = GetState(symbol);
         lock (state.Gate)
         {
+            if (state.Parked)
+                return false;
+
             if (state.QuarantinedUntilUtc != default && nowUtc < state.QuarantinedUntilUtc)
                 return false;
 
@@ -470,6 +590,13 @@ public sealed class MarketAnalyzer
         var state = GetState(symbol);
         lock (state.Gate)
         {
+            // P0.3a шаг 5: изоляция — терминальное состояние эпизода, лечится только оператором.
+            if (state.Parked)
+            {
+                reason = "parked:" + (state.ParkReason ?? "persistent-silence");
+                return false;
+            }
+
             if (state.QuarantinedUntilUtc != default && nowUtc < state.QuarantinedUntilUtc)
             {
                 reason = "quarantined:" + (state.QuarantineReason ?? "unknown");
@@ -577,6 +704,9 @@ public sealed class MarketAnalyzer
             if (state.RecoveryRequired || !state.Calculator.AllReady)
                 return null;
 
+            if (state.Parked)
+                return null;
+
             if (state.QuarantinedUntilUtc != default && DateTime.UtcNow < state.QuarantinedUntilUtc)
                 return null;
 
@@ -585,3 +715,17 @@ public sealed class MarketAnalyzer
         }
     }
 }
+
+/// <summary>
+/// P0.3a шаг 5: снимок изоляции символа для журнала/метрик/операторского UI.
+/// Streak — карантины подряд без live-подтверждения обоих стримов; QuarantinedSeconds — сумма
+/// фактических секунд карантина текущего эпизода (не сбрасывается lift'ом, обнуляется только resume).
+/// </summary>
+public sealed record SymbolIsolationSnapshot(
+    string Symbol,
+    int Streak,
+    bool Parked,
+    DateTime? ParkedSinceUtc,
+    string? ParkReason,
+    double QuarantinedSeconds,
+    DateTime? QuarantinedUntilUtc);

@@ -86,6 +86,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
             Trading.RefreshExternalCandidates();
         });
         _engine.OnExternalCandidatesChanged += () => RunOnUiThread(() => Trading.RefreshExternalCandidates());
+        // P0.3a шаг 5: изоляция/возврат пары — операторский список обновляется по событию движка.
+        _engine.OnParkedSymbolsChanged += () => RunOnUiThread(() => Trading.RefreshParkedSymbols());
         _engine.OnKillSwitchEngaged += reason => RunOnUiThread(() =>
         {
             Trading.PanicStatusText = $"Kill-switch взведён ({reason}): новые входы заблокированы.";

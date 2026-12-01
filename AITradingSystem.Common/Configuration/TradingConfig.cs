@@ -333,6 +333,23 @@ public sealed class TradingConfig
     public int MarketDataReconnectCooldownSeconds { get; set; } = 60;
 
     /// <summary>
+    /// P0.3a шаг 5: сколько карантинов подряд без live-подтверждения обоих стримов переводят символ
+    /// в терминальную изоляцию (park): подписка снимается, recovery-цикл по символу останавливается,
+    /// входы запрещены, возврат возможен только явной командой оператора.
+    /// Экспоненциальный backoff с потолком сам по себе не решает проблему — после потолка
+    /// цикл «карантин → lift → REST → resubscribe → reconnect → карантин» повторяется вечно одинаково.
+    /// </summary>
+    public int MarketDataQuarantineParkStreak { get; set; } = 5;
+
+    /// <summary>
+    /// P0.3a шаг 5: бюджет принудительных реконнектов ОБЩЕГО рыночного сокета на скользящий час.
+    /// Несколько молчащих пар (ENJ/STRAX/DASH) не имеют права раз за разом рвать сокет,
+    /// по которому доставляются здоровые пары. 0 = принудительный реконнект запрещён совсем
+    /// (остаётся per-symbol resubscribe и карантин/изоляция).
+    /// </summary>
+    public int MarketDataReconnectMaxPerHour { get; set; } = 6;
+
+    /// <summary>
     /// Период обновления стакана ордеров в секундах (FR-1.3).
     /// </summary>
     public int OrderBookUpdateIntervalSeconds { get; set; } = 3;
@@ -611,6 +628,12 @@ public sealed class TradingConfig
             throw new InvalidOperationException(
                 $"MarketDataQuarantineMaxSeconds ({MarketDataQuarantineMaxSeconds}) не может быть меньше MarketDataQuarantineSeconds ({MarketDataQuarantineSeconds})");
 
+        if (MarketDataQuarantineParkStreak < 3 || MarketDataQuarantineParkStreak > 50)
+            throw new InvalidOperationException(
+                $"MarketDataQuarantineParkStreak должен быть в диапазоне [3; 50]. Текущее: {MarketDataQuarantineParkStreak}");
+        if (MarketDataReconnectMaxPerHour < 0 || MarketDataReconnectMaxPerHour > 60)
+            throw new InvalidOperationException(
+                $"MarketDataReconnectMaxPerHour должен быть в диапазоне [0; 60]. Текущее: {MarketDataReconnectMaxPerHour}");
         if (MarketDataReconnectCooldownSeconds < 10 || MarketDataReconnectCooldownSeconds > 600)
             throw new InvalidOperationException(
                 $"MarketDataReconnectCooldownSeconds должен быть в диапазоне [10; 600]. Текущее: {MarketDataReconnectCooldownSeconds}");

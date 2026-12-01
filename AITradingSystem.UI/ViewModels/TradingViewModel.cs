@@ -44,6 +44,14 @@ public partial class TradingViewModel : ObservableObject
 	[ObservableProperty]
 	private string _panicStatusText = string.Empty;
 
+	/// <summary>P0.3a шаг 5: изолированные (parked) символы — молчали дольше бюджета recovery.</summary>
+	[ObservableProperty]
+	private ObservableCollection<ParkedSymbolRow> _parkedSymbols = new();
+
+	/// <summary>P0.3a шаг 5: пояснение изоляции и того, что делает кнопка возврата.</summary>
+	[ObservableProperty]
+	private string _parkedStatusText = "Изолированных пар нет: все стримы обслуживаются обычным recovery.";
+
 	public TradingViewModel(
 		PositionManager positionManager,
 		TradingEngine engine,
@@ -58,6 +66,7 @@ public partial class TradingViewModel : ObservableObject
 		_account = account;
 		UpdateAccount();
 		RefreshExternalCandidates();
+		RefreshParkedSymbols();
 
 		// Загрузка начальных данных
 		foreach (var pos in _positionManager.GetOpenPositions())
@@ -129,8 +138,58 @@ public partial class TradingViewModel : ObservableObject
 			(string.IsNullOrEmpty(_account.LastError) ? string.Empty : " · " + _account.LastError);
 	}
 
-	/// <summary>Phase 1.7: перечитать кандидатов из движка (событие или обновление аккаунта).</summary>
-	public void RefreshExternalCandidates()
+	/// <summary>
+	/// P0.3a шаг 5: перечитать изолированные пары. Изоляция терминальна для эпизода:
+	/// символ не вернётся сам ни по истечению карантина, ни по живому тику, ни после реконнекта.
+	/// </summary>
+	public void RefreshParkedSymbols()
+	{
+		ParkedSymbols.Clear();
+		foreach (var snapshot in _engine.ParkedSymbols)
+			ParkedSymbols.Add(new ParkedSymbolRow(snapshot));
+
+		ParkedStatusText = ParkedSymbols.Count == 0
+			? "Изолированных пар нет: все стримы обслуживаются обычным recovery."
+			: $"Изолировано пар: {ParkedSymbols.Count}. Подписка снята, recovery остановлен, входы запрещены. " +
+			  "«Вернуть» — команда оператора: подписка возвращается, серия карантинов обнуляется, " +
+			  "но вход разрешится только после REST-прогрева и живых kline+depth. " +
+			  "Здоровые пары изоляция не затрагивает.";
+	}
+
+	/// <summary>P0.3a шаг 5: команда оператора — вернуть изолированную пару в контур восстановления.</summary>
+	[RelayCommand]
+	private async Task ResumeParkedSymbolAsync(string? symbol)
+	{
+		if (string.IsNullOrWhiteSpace(symbol)) return;
+
+		var confirm = MessageBox.Show(
+			$"Вернуть {symbol} из изоляции в восстановление?\n\n" +
+			"Подписка на kline/стакан будет возвращена, серия карантинов обнулится.\n" +
+			"Входы останутся запрещены до REST-прогрева и живого подтверждения обоих стримов.\n" +
+			"Если пара снова замолчит, эскалация начнётся заново и снова дойдёт до изоляции.",
+			"Возврат изолированной пары", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+		if (confirm != MessageBoxResult.Yes) return;
+
+		try
+		{
+			var ok = await _engine.ResumeParkedSymbolAsync(symbol);
+			if (!ok)
+				MessageBox.Show($"{symbol} не находится в изоляции.", "Возврат не требуется",
+					MessageBoxButton.OK, MessageBoxImage.Information);
+		}
+		catch (Exception ex)
+		{
+			_logger.LogError(ex, "Ошибка возврата изолированной пары {Symbol}", symbol);
+			MessageBox.Show($"Не удалось вернуть {symbol}: {ex.Message}", "Ошибка",
+				MessageBoxButton.OK, MessageBoxImage.Error);
+		}
+		finally
+		{
+			RefreshParkedSymbols();
+		}
+	}
+
+	/// <summary>Phase 1.7: перечитать кандидатов из движка (событие или обновление аккаунта).</summary>	public void RefreshExternalCandidates()
 	{
 		var manual = ExternalCandidates.ToDictionary(r => r.Symbol, r => r.ManualEntryPrice, StringComparer.OrdinalIgnoreCase);
 		ExternalCandidates.Clear();

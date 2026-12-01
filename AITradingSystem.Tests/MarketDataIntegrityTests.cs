@@ -3,6 +3,7 @@ using AITradingSystem.Core.Indicators;
 using AITradingSystem.Core.Models.MarketData;
 using AITradingSystem.Services.Analysis;
 using AITradingSystem.Services.Monitoring;
+using AITradingSystem.Services.Trading;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AITradingSystem.Tests;
@@ -671,5 +672,174 @@ public class MarketDataIntegrityTests
         Assert.Contains("no-live-tick:stale-kline=2", summary);
         Assert.Contains("ENJUSDT=2(failed 1)", summary);
         Assert.Contains("DOGEUSDT=1", summary);
+    }
+
+    /// <summary>
+    /// P0.3a шаг 5: backoff с потолком не прекращает цикл — после порога серии символ изолируется
+    /// терминально. Ни истечение срока, ни живой тик, ни реконнект не возвращают его сами:
+    /// только явная команда оператора, и она возвращает в восстановление, а не в торговлю.
+    /// Тесты добавлены, но не запускались (запрет сборок/прогонов в этом проходе).
+    /// </summary>
+    [Fact]
+    public void MarketAnalyzer_Park_Is_Terminal_Until_Operator_Resume()
+    {
+        var analyzer = NewAnalyzer();
+        var lastClosed = CandleSchedule.GetLastClosedOpenTime(DateTime.UtcNow, Interval);
+        var now = lastClosed + Interval + TimeSpan.FromSeconds(Interval.TotalSeconds / 2);
+        var history = ClosedHistory("ENJUSDT", 250, lastClosed);
+        Assert.True(analyzer.TryReloadHistory("ENJUSDT", history, Interval, 200, now, out _, TimeSpan.FromSeconds(20)));
+
+        var t = now;
+        for (var i = 1; i <= 5; i++)
+        {
+            Assert.Equal(i, analyzer.Quarantine("ENJUSDT", "no-live-tick:silent-both", t, TimeSpan.FromSeconds(300)));
+            t += TimeSpan.FromSeconds(301);
+            Assert.True(analyzer.TryLiftExpiredQuarantine("ENJUSDT", t));
+        }
+
+        var (streak, quarantinedSeconds) = analyzer.Park("ENJUSDT", "no-live-tick:silent-both", t);
+        Assert.Equal(5, streak);
+        Assert.True(quarantinedSeconds >= 1500d);
+        Assert.True(analyzer.IsParked("ENJUSDT", out var parkReason));
+        Assert.Equal("no-live-tick:silent-both", parkReason);
+        Assert.Contains("ENJUSDT", analyzer.GetParkedSymbols());
+
+        Assert.False(analyzer.IsDataFresh("ENJUSDT", t, TimeSpan.FromSeconds(30), out var parkedReason));
+        Assert.StartsWith("parked:", parkedReason);
+
+        // expiry-lift, живой тик и resume-after-reconnect не выводят символ из изоляции.
+        Assert.False(analyzer.TryLiftExpiredQuarantine("ENJUSDT", t + TimeSpan.FromHours(5)));
+        analyzer.NoteKline("ENJUSDT", t + TimeSpan.FromSeconds(1));
+        analyzer.NoteOrderBook("ENJUSDT", t + TimeSpan.FromSeconds(1));
+        Assert.True(analyzer.IsParked("ENJUSDT", out _));
+        Assert.False(analyzer.TryConsumeLiveConfirmation("ENJUSDT", out _));
+        Assert.False(analyzer.TryResumeAfterReconnect("ENJUSDT", t + TimeSpan.FromSeconds(2), Interval, TimeSpan.FromSeconds(20)));
+        Assert.False(analyzer.IsDataFresh("ENJUSDT", t + TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(30), out _));
+
+        // Команда оператора: серия обнуляется, символ идёт в REST-прогрев, вход всё ещё запрещён.
+        Assert.True(analyzer.TryResumeParked("ENJUSDT", t + TimeSpan.FromSeconds(10), out var previousReason, out var parkedSeconds));
+        Assert.Equal("no-live-tick:silent-both", previousReason);
+        Assert.True(parkedSeconds >= 10d);
+        Assert.False(analyzer.IsParked("ENJUSDT", out _));
+        Assert.Empty(analyzer.GetParkedSymbols());
+        Assert.Equal(0, analyzer.GetQuarantineStreak("ENJUSDT"));
+        Assert.True(analyzer.IsRecoveryRequired("ENJUSDT"));
+        Assert.False(analyzer.IsDataFresh("ENJUSDT", t + TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30), out var afterResume));
+        Assert.Equal("operator-resume", afterResume);
+        Assert.False(analyzer.TryResumeParked("ENJUSDT", t + TimeSpan.FromSeconds(11), out _, out _));
+    }
+
+    /// <summary>
+    /// P0.3a шаг 5: изоляция ENJ/STRAX/DASH не должна стоить здоровым парам свежести —
+    /// критерий P0.3a «healthy пары не теряют freshness».
+    /// </summary>
+    [Fact]
+    public void Parked_Symbol_Does_Not_Cost_Healthy_Symbol_Freshness()
+    {
+        var analyzer = NewAnalyzer();
+        var lastClosed = CandleSchedule.GetLastClosedOpenTime(DateTime.UtcNow, Interval);
+        var now = lastClosed + Interval + TimeSpan.FromSeconds(Interval.TotalSeconds / 2);
+
+        foreach (var symbol in new[] { "ENJUSDT", "STRAXUSDT", "DASHUSDT", "DOGEUSDT", "XRPUSDT", "BNBUSDT" })
+        {
+            var history = ClosedHistory(symbol, 250, lastClosed);
+            Assert.True(analyzer.TryReloadHistory(symbol, history, Interval, 200, now, out _, TimeSpan.FromSeconds(20)));
+            analyzer.NoteKline(symbol, now);
+            analyzer.NoteOrderBook(symbol, now);
+            Assert.True(analyzer.TryConsumeLiveConfirmation(symbol, out _));
+        }
+
+        foreach (var silent in new[] { "ENJUSDT", "STRAXUSDT", "DASHUSDT" })
+        {
+            analyzer.Quarantine(silent, "no-live-tick:silent-both", now, TimeSpan.FromSeconds(300));
+            analyzer.Park(silent, "no-live-tick:silent-both", now + TimeSpan.FromSeconds(1));
+        }
+
+        var later = now + TimeSpan.FromSeconds(5);
+        foreach (var healthy in new[] { "DOGEUSDT", "XRPUSDT", "BNBUSDT" })
+        {
+            analyzer.NoteKline(healthy, later);
+            analyzer.NoteOrderBook(healthy, later);
+            Assert.True(analyzer.IsDataFresh(healthy, later, TimeSpan.FromSeconds(30), out var reason), $"{healthy}: {reason}");
+            Assert.False(analyzer.IsParked(healthy, out _));
+        }
+
+        Assert.Equal(new[] { "DASHUSDT", "ENJUSDT", "STRAXUSDT" }, analyzer.GetParkedSymbols());
+    }
+
+    /// <summary>
+    /// P0.3a шаг 5: cooldown ограничивает частоту общего реконнекта, бюджет — количество за окно.
+    /// Исчерпанный бюджет не даёт нескольким молчащим парам рвать сокет здоровых пар по кругу.
+    /// </summary>
+    [Fact]
+    public void Reconnect_Budget_Caps_Forced_Reconnects_Per_Sliding_Window()
+    {
+        var start = new DateTime(2026, 12, 2, 12, 0, 0, DateTimeKind.Utc);
+        var budget = new MarketReconnectBudget(3, TimeSpan.FromHours(1));
+
+        for (var i = 0; i < 3; i++)
+            Assert.True(budget.TryAcquire(start + TimeSpan.FromMinutes(i * 10), out _, out _));
+
+        Assert.False(budget.TryAcquire(start + TimeSpan.FromMinutes(30), out var used, out var retryAfter));
+        Assert.Equal(3, used);
+        Assert.Equal(start + TimeSpan.FromHours(1), retryAfter);
+        Assert.Equal(3, budget.Used(start + TimeSpan.FromMinutes(30)));
+
+        // Окно скользит: слот освобождается ровно через час после первого разрешения.
+        Assert.True(budget.TryAcquire(start + TimeSpan.FromMinutes(61), out _, out _));
+        Assert.Equal(3, budget.Used(start + TimeSpan.FromMinutes(61)));
+    }
+
+    [Fact]
+    public void Reconnect_Budget_Zero_Forbids_Forced_Reconnect_Entirely()
+    {
+        var now = new DateTime(2026, 12, 2, 12, 0, 0, DateTimeKind.Utc);
+        var budget = new MarketReconnectBudget(0);
+        Assert.False(budget.TryAcquire(now, out var used, out var retryAfter));
+        Assert.Equal(0, used);
+        Assert.Null(retryAfter);
+        Assert.Equal(0, budget.Used(now + TimeSpan.FromHours(2)));
+    }
+
+    [Fact]
+    public void Config_Validates_Park_Streak_And_Reconnect_Budget()
+    {
+        var config = new TradingConfig { MarketDataQuarantineParkStreak = 2 };
+        Assert.Throws<InvalidOperationException>(() => config.Validate());
+
+        config = new TradingConfig { MarketDataQuarantineParkStreak = 51 };
+        Assert.Throws<InvalidOperationException>(() => config.Validate());
+
+        config = new TradingConfig { MarketDataReconnectMaxPerHour = -1 };
+        Assert.Throws<InvalidOperationException>(() => config.Validate());
+
+        config = new TradingConfig { MarketDataReconnectMaxPerHour = 61 };
+        Assert.Throws<InvalidOperationException>(() => config.Validate());
+
+        config = new TradingConfig { MarketDataQuarantineParkStreak = 5, MarketDataReconnectMaxPerHour = 0 };
+        config.Validate();
+    }
+
+    [Fact]
+    public void Metrics_Record_Park_Resume_And_Reconnect_Budget_Skips()
+    {
+        var metrics = new MetricsCollector();
+        metrics.RecordMarketDataSymbolParked("ENJUSDT");
+        metrics.RecordMarketDataSymbolParked("ENJUSDT");
+        metrics.RecordMarketDataSymbolParked("STRAXUSDT");
+        metrics.RecordMarketDataOperatorResume();
+        metrics.RecordMarketDataReconnectBudgetSkip();
+        metrics.RecordMarketDataReconnectBudgetSkip();
+
+        Assert.Equal(3, metrics.MarketDataSymbolParks);
+        Assert.Equal(2, metrics.MarketDataParksBySymbol["ENJUSDT"]);
+        Assert.Equal(1, metrics.MarketDataParksBySymbol["STRAXUSDT"]);
+        Assert.Equal(1, metrics.MarketDataOperatorResumes);
+        Assert.Equal(2, metrics.MarketDataReconnectBudgetSkips);
+
+        var summary = metrics.GetSummary();
+        Assert.Contains("symbol parks 3", summary);
+        Assert.Contains("operator resumes 1", summary);
+        Assert.Contains("reconnect budget skips 2", summary);
     }
 }
