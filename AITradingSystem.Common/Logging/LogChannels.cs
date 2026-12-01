@@ -405,12 +405,13 @@ public static class ExchangeLog
         // Phase 10: повторяющийся алерт живёт по экспоненциальному расписанию, а не каждые 300 с.
         // gatePayload — структурное состояние (без «живых» чисел вроде цены/возраста):
         // иначе тикающая цена делала бы каждый повтор «новым событием» и dedup не работал.
-        if (gateKey is not null && !LogGate.PassAlert(gateKey, gatePayload ?? detail, out var repeats, out var escalation)) return;
         if (gateKey is null)
         {
             Write(LogEventLevel.Warning, code, symbol, detail, ex);
             return;
         }
+
+        if (!LogGate.PassAlert(gateKey, gatePayload ?? detail, out var repeats, out var escalation)) return;
 
         Write(LogEventLevel.Warning, code, symbol, detail + ExchangeLog.AlertTag(repeats, escalation), ex);
     }
