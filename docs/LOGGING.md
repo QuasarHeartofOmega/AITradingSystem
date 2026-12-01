@@ -10,7 +10,7 @@
 | `system` | `trading-*.log` | Жизненный цикл приложения, инфраструктура, ошибки без явного канала. Общий лог также принимает недиагностические события других каналов, если они не исключены настройкой. |
 | `trade` | `trades-*.log` | Решения, финальные исходы, ордера, позиции, риск, kill-switch, реконсиляция, роль LLM. |
 | `exchange` | `exchange-*.log` | REST/WS Binance: запросы, ответы, сводки тел, вес лимитов, ошибки API, баланс. |
-| `ai` | `ai-*.log` | PROMPT / THINKING / RESPONSE / GENERATION / PARSED-SIGNAL, загрузка модели и ошибки инференса. |
+| `ai` | `ai-*.log` | `AI-INFERENCE` (одна строка на запрос, всегда), PROMPT / THINKING / RESPONSE / GENERATION / PARSED-SIGNAL, загрузка модели и ошибки инференса. |
 | `ai-native` | `ai-native-*.log` | Сырой вывод llama.cpp/ggml. Только этот файл; не попадает в консоль и общий лог. |
 | `news` | `news-*.log` | Новостные запросы, ответы, пропуски провайдеров и контекст для модели. |
 
@@ -78,8 +78,22 @@ yyyy-MM-dd HH:mm:ss.fff zzz [LVL] [канал] Источник: EVENT-CODE key=
 | `MaxTextLength` | `8000` | Обрезка одного текстового блока; `0` — без обрезки. |
 | `MaskSecrets` | `true` | Маскирование подписей, ключей, токенов и listenKey в URL/JSON/заголовках/блоках. |
 | `StateHeartbeatSeconds` | `300` | Повтор неизменившегося состояния со счётчиком `repeats`; `0` — только изменения; `-1` — без подавления. |
-| `MaxFileSizeMb` | `25` | Размерный предел одного файла. |
-| `RetainedFileCount` | `14` | Число хранимых файлов на приёмник, включая суточные и размерные роли. |
+| `MaxFileSizeMb` | `50` | Размерный предел одного файла (кроме `exchange`). |
+| `RetainedFileCount` | `30` | Число хранимых файлов на приёмник, включая суточные и размерные роли. |
+| `ExchangeMaxFileSizeMb` | `100` | Отдельный бюджет канала `exchange`: при `LogHttpTraffic` он растёт быстрее всех. |
+| `ExchangeRetainedFileCount` | `30` | Число файлов `exchange`. |
+| `SoakMode` | `false` | Поднимает ротацию до soak-минимума: файл ≥100 МБ / ≥48 файлов, `exchange` ≥200 МБ / ≥60 файлов. Большие значения оператора сохраняются. |
+| `AlertEscalationBaseSeconds` | `60` | Первый интервал повтора неизменившегося шумного алерта. |
+| `AlertEscalationMaxSeconds` | `3600` | Потолок интервала повтора (дальше — раз в час). |
+
+Телеметрия ресурсов живёт в секции `Trading` (значения по умолчанию `TradingConfig`):
+
+| Ключ | По умолчанию | Смысл |
+|---|---:|---|
+| `ResourceHeartbeatSeconds` | `60` | Период `RESOURCE-HEARTBEAT`; `0` — выключить. |
+| `LoopHeartbeatStallSeconds` | `180` | Порог простоя итераций цикла при работающем движке → `LOOP-HEARTBEAT-MISSING`. |
+| `MemoryGrowthAlertMbPerHour` | `150` | Порог тренда working set → `MEMORY-GROWTH`; `0` — не алертить. |
+| `InferenceP90AlertMs` | `0` | Порог p90 latency инференса → `INFERENCE-P90-HIGH`; `0` — только метрика. |
 
 `AI:NativeLogLevel` отдельно управляет порогом перехвата нативного вывода llama.cpp (`Off|Error|Warn|Info|Debug`).
 `Logging:LogNativeAiOutput=false` отключает запись уже перехваченных строк в `ai-native`.
@@ -91,6 +105,77 @@ yyyy-MM-dd HH:mm:ss.fff zzz [LVL] [канал] Источник: EVENT-CODE key=
 - Маскирование снижает риск утечки, но не заменяет проверку логов перед публикацией.
 - `Full` и `MaxTextLength=0` предназначены только для локальной глубокой отладки.
 - Оценка эффекта аудита (~48 МБ/час → ~1–2 МБ/час) является расчётной целью; новый runtime-замер не выполнялся.
+
+## Шапка прогона (RUN-HEADER)
+
+Шаг 7 (Phases 2.6 / 3.1 / 10). Каждый канал начинается строкой `RUN-HEADER`, чтобы отдельно
+собранный файл был атрибутируем без сопоставления с другими файлами:
+
+```text
+RUN-HEADER stage=engine-start build=<16 hex> build_version=<...> pid=<...> process_start_utc=<...>
+  run_id=<...> config_hash=<...> environment=Demo mode=Demo account=<fingerprint> ledger_source=Demo
+  formulas=indicators=2 gates=e1=1,risk=1,liquidity=1,portfolio=1,symbol-policy=1,external=1,indicators=2
+  candle_close_source=exchange-x-flag,clock-fallback symbols_active=DOGEUSDT,... ai_role=Shadow
+  ai_backend=Vulkan gpu=<summary> soak_mode=false ...
+```
+
+- `stage=boot` пишется при инициализации логгера (до загрузки модели и до расчёта effective universe),
+  `stage=engine-start` — на старте движка, когда известны активные пары, роль LLM и версии гейтов.
+- `build` — SHA-256 фактически загруженных сборок (`BuildInfo`), а не git-commit. Он же пишется
+  в каждую запись E1 (`build_hash`); несовпадение между прогонами означает «версия менялась».
+- `formulas`/`gates` — версии формул индикаторов и контрактов; бакеты решений с разными версиями
+  несравнимы. `config_hash` — хэш эффективного конфига (тот же, что в `SYMBOL-UNIVERSE`).
+- Повторная идентичная шапка подавляется; смена эффективной конфигурации даёт новую шапку.
+
+## Телеметрия ресурсов и живости цикла
+
+`RESOURCE-HEARTBEAT` (канал `system`, период `Trading:ResourceHeartbeatSeconds`) содержит:
+`working_set_mb`, `private_mb`, `gc_heap_mb`, `ws_baseline_mb`, `ws_trend_mb_per_h`,
+`handles`, `threads`, `gc_gen0/1/2`, `vram_total_mb`, `vram_free_mb`, `engine_running`,
+`loop_iterations`, `loop_age_s`, `loop_last_ms`, `loop_max_ms`, `inference_samples`,
+`inference_p50_ms`, `inference_p90_ms`, `inference_p99_ms`, `inference_max_ms`,
+`execution_queue_depth`, `build`.
+
+Тренд памяти — наклон линейной регрессии по окну 30 минут (минимум 10 минут данных),
+в МБ/час: разовый пик GC не считается утечкой. Алерты:
+
+| Код | Условие | Уровень |
+|---|---|---|
+| `LOOP-HEARTBEAT-MISSING` | движок `Running`, но итераций цикла нет дольше `LoopHeartbeatStallSeconds` | `ERR` |
+| `MEMORY-GROWTH` | тренд working set выше `MemoryGrowthAlertMbPerHour` | `WRN` |
+| `INFERENCE-P90-HIGH` | p90 инференса выше `InferenceP90AlertMs` (≥5 отсчётов) | `WRN` |
+
+Алерты дедуплицируются с эскалацией и уходят в Telegram один раз на ступень. Автоматического
+перезапуска по метрике нет — контролируемый restart остаётся отдельной задачей Phase 10.
+
+## Dedup шумных алертов
+
+Повторяющееся состояние больше не печатается каждые `StateHeartbeatSeconds` одинаковой строкой.
+Для «залипших» алертов интервал повтора растёт экспоненциально: `base·2^k` с потолком
+`AlertEscalationMaxSeconds`; в строке видны `repeats=N` (сколько подавлено) и `escalation=K`.
+Изменение состояния печатается немедленно и сбрасывает эскалацию.
+
+Под это правило попадают: `EXTERNAL-DUST`, `DATA-STREAM-DIAG`, `OUTCOME … stage=execution-state`
+(а также `data`/`liquidity`), алерты heartbeat и `TradeLog.Warn/Error` с `gateKey`.
+
+Dedup сравнивает **структурное состояние**, а не тикающие числа: возраст сообщений, цена и
+счётчики секунд нормализуются, иначе каждый тик делал бы повтор «новым событием».
+Полный машинный след каждого решения остаётся в E1 ledger — там ничего не подавляется.
+
+## Сбор артефактов soak
+
+```powershell
+python tools/collect_soak.py --runtime "C:/path/to/runtime" --out soak-20261202.zip
+```
+
+В архив входят: все каналы логов (**включая `ai-*.log` и `ai-native-*.log`**),
+`data/ledger/<env>-<source>/<account>/{decisions,fills,outcomes}.jsonl`, `data/state/*.json`,
+`data/trades.json`, маскированные `appsettings.json`/`symbols.json` и `manifest.json`
+(RUN-HEADER, окно времени, счётчики событий по классам, размеры каналов, число строк E1).
+
+Скрипт предупреждает, если в наборе нет `ai`-канала, E1 JSONL, `RUN-HEADER` или
+`RESOURCE-HEARTBEAT` — именно эти пробелы делали логи 28–29.11 непригодными как soak.
+Маскирование включено по умолчанию; `--no-mask` только для локального разбора.
 
 ## Словарь основных кодов
 
@@ -144,11 +229,16 @@ yyyy-MM-dd HH:mm:ss.fff zzz [LVL] [канал] Источник: EVENT-CODE key=
 | `WS-SUBSCRIBE-SENT`, `WS-SUBSCRIBE-ACK`, `WS-SUBSCRIBE-ERROR` | P0.3a: контрольные кадры SUBSCRIBE/UNSUBSCRIBE с id, подтверждением сервера и latency. Подтверждение подписки не равно живому потоку данных. |
 | `BINANCE-ENV` | REST/stream URL окружения. |
 | `SYMBOL-NOT-FOUND`, `KLINES-SKIPPED` | Проблемы справочника/свечей. |
+| `RUN-HEADER` | Шапка прогона: build/config hash, версии формул/гейтов, universe, backend, режим. |
+| `RESOURCE-HEARTBEAT` | Память/handles/threads/VRAM, перцентили инференса, живость цикла. |
+| `LOOP-HEARTBEAT-MISSING` | Движок работает, итераций цикла нет — зависание контура. |
+| `MEMORY-GROWTH` / `INFERENCE-P90-HIGH` | Тренд памяти / хвост latency выше порога soak. |
 
 ### AI / AI-native
 
 | Код | Значение |
 |---|---|
+| `AI-INFERENCE` | Одна строка на инференс: роль, исход, `elapsed_ms`, `queue_wait_ms`, попытки, backend, ctx. Пишется всегда, даже при выключенных телах промптов/ответов. |
 | `AI-PROMPT` | Промпт с метаданными модели, роли, контекста и бюджета токенов. |
 | `AI-RESPONSE` | Сырой ответ до парсинга. |
 | `AI-THINKING` | Блок рассуждений. |
@@ -184,6 +274,7 @@ python tools/watch_logs.py --channel trading --dir AITradingSystem.UI/bin/Debug/
 ## Диагностика проблем
 
 - **Нет `ai-*.log` с промптами:** проверьте `DiagnosticsLevel=Debug`, `LogPrompts=true`, `SeparateChannelFiles=true` и роль AI не `Off`.
+- **`ai-*.log` содержит только загрузку модели:** инференсов не было (роль `Off`/нет запросов) либо тела выключены; `AI-INFERENCE` пишется независимо от `LogPrompts`/`LogAiResponses` — если нет и его, модель не вызывалась.
 - **Нет HTTP-тел:** это штатный `Summary`; для глубокой отладки временно задайте `HttpBodyMode=Full`.
 - **Мало строк `OUTCOME`/`RECON-SUMMARY`:** работает подавление повторов; ищите `repeats=` или задайте `StateHeartbeatSeconds=-1` локально.
 - **Нативный лог не виден в `ai`:** так и задумано; смотрите `ai-native-*.log` и `AI:NativeLogLevel`.

@@ -1,4 +1,5 @@
 ﻿using AITradingSystem.Common.Configuration;
+using AITradingSystem.Common.Diagnostics;
 using AITradingSystem.Common.Logging;
 using AITradingSystem.Core.Models.Enums;
 using AITradingSystem.Core.Models.MarketData;
@@ -11,6 +12,7 @@ using AITradingSystem.Services.Analysis;
 using AITradingSystem.Services.Monitoring;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 
 namespace AITradingSystem.Services.Trading;
@@ -300,6 +302,7 @@ public sealed class TradingEngine : IAsyncDisposable
                 _config.Trading.VolatileSymbols, _config.Trading.StablecoinPairs, _config.Trading.BenchmarkSymbols);
             var aiRole = _config.AI.ResolvedRole;
             TradeLog.LlmRole(aiRole.ToString(), _config.AI.Enabled, _config.AI.VetoBudgetSeconds);
+            EmitRunHeader(aiRole);
 
             // P0.5: модель загружается только если роль не Off — детерминированный путь работает без неё.
             if (aiRole != AiRole.Off)
@@ -726,6 +729,8 @@ public sealed class TradingEngine : IAsyncDisposable
         {
             try
             {
+                // Phase 10: живость цикла измеряется фактом завершённой итерации, а не наличием решений.
+                var iteration = Stopwatch.StartNew();
                 if (_status == BotStatus.Running)
                 {
                     if (DateTime.UtcNow >= _nextAccountRefreshUtc)
@@ -737,6 +742,9 @@ public sealed class TradingEngine : IAsyncDisposable
                     await RunGuardedPhaseAsync("correlation-benchmark", EnsureCorrelationBenchmarkAsync, ct);
                     await ProcessSymbolsGuardedAsync(ct);
                 }
+
+                iteration.Stop();
+                _metrics.RecordLoopIteration(iteration.Elapsed.TotalMilliseconds);
 
                 await Task.Delay(TimeSpan.FromSeconds(_config.Trading.AnalysisIntervalSeconds), ct);
             }
@@ -3403,7 +3411,52 @@ public sealed class TradingEngine : IAsyncDisposable
     private void SetStatus(BotStatus status)
     {
         _status = status;
+        // Phase 10: watchdog отличает «движок остановлен оператором» от «цикл завис».
+        _metrics.SetEngineRunning(status == BotStatus.Running);
         OnStatusChanged?.Invoke(status);
+    }
+
+    /// <summary>
+    /// Phase 2.6 / 3.1: стартовая шапка прогона во всех каналах лога.
+    /// Без неё soak не атрибутируем: build hash, config hash, версии формул/гейтов, эффективный
+    /// список пар, backend/GPU и режим должны лежать в самом файле, а не в переписке оператора.
+    /// </summary>
+    private void EmitRunHeader(AiRole aiRole)
+    {
+        var gpu = GpuProbe.Detect();
+        var versions = E1Runtime.ContractVersions;
+        var mode = _config.Trading.PaperTradingMode ? "Paper" : _restClient.EnvironmentName;
+
+        var fields = new Dictionary<string, string>
+        {
+            ["run_id"] = _e1.RunId,
+            ["config_hash"] = _configHash,
+            ["environment"] = _restClient.EnvironmentName,
+            ["mode"] = mode,
+            ["account"] = _e1.AccountFingerprint,
+            ["ledger_source"] = _e1.Source.ToString(),
+            ["formulas"] = "indicators=" + AITradingSystem.Core.Indicators.IndicatorFormulaVersion.Version,
+            ["gates"] = string.Join(",", versions.Select(v => v.Key + "=" + v.Value)),
+            ["candle_close_source"] = "exchange-x-flag,clock-fallback",
+            ["symbols_active"] = _activeSymbols.Count > 0 ? string.Join(",", _activeSymbols) : "-",
+            ["symbols_volatile"] = string.Join(",", _config.Trading.VolatileSymbols),
+            ["symbols_benchmark"] = string.Join(",", _config.Trading.BenchmarkSymbols),
+            ["symbols_stable"] = string.Join(",", _config.Trading.StablecoinPairs),
+            ["candle_interval"] = _config.Trading.CandleInterval,
+            ["ai_role"] = aiRole.ToString(),
+            ["ai_backend"] = _config.AI.Backend,
+            ["ai_ctx"] = _config.AI.ContextSize.ToString(CultureInfo.InvariantCulture),
+            ["gpu"] = gpu.Summary,
+            ["vram_total_mb"] = gpu.VramTotalMb.ToString(CultureInfo.InvariantCulture),
+            ["external_adopt"] = _config.Trading.AdoptExternalPositions.ToString(),
+            ["allow_short"] = _config.Trading.AllowShort ? "true" : "false",
+            ["market_entry"] = _config.Trading.UseMarketEntry ? "true" : "false",
+            ["resource_heartbeat_s"] = _config.Trading.ResourceHeartbeatSeconds.ToString(CultureInfo.InvariantCulture),
+            ["loop_stall_alert_s"] = _config.Trading.LoopHeartbeatStallSeconds.ToString(CultureInfo.InvariantCulture),
+            ["soak_mode"] = _config.Logging.SoakMode ? "true" : "false"
+        };
+
+        RunHeaderLog.Emit("engine-start", fields);
     }
 
     public async ValueTask DisposeAsync()

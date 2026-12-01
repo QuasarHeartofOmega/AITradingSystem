@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -653,7 +653,15 @@ public sealed class QwenModel : IAIModel
         if (!PromptBuilder.CanBuild(context))
             throw new InvalidOperationException("AI role/symbol policy forbids building a prompt (Off or excluded symbol).");
 
+        // Phase 2.6: один AI-INFERENCE на запрос в отдельном ai-канале — даже если тела
+        // промптов/ответов выключены. Без этого latency/пользу модели измерить нечем.
+        var totalSw = Stopwatch.StartNew();
+        var queueSw = Stopwatch.StartNew();
+        var inferenceOutcome = "error";
+        var attemptsUsed = 0;
+
         await _inferenceLock.WaitAsync(ct);
+        queueSw.Stop();
         try
         {
             _disableThinkingForRequest = context.DisableThinking;
@@ -673,6 +681,7 @@ public sealed class QwenModel : IAIModel
 
             for (var attempt = 1; attempt <= maxAttempts; attempt++)
             {
+                attemptsUsed = attempt;
                 ct.ThrowIfCancellationRequested();
 
                 // «Ремонт»: со второй попытки показываем модели её невалидный ответ и ошибку.
@@ -745,7 +754,7 @@ public sealed class QwenModel : IAIModel
                             $"entry={LogOptions.N(signal.EntryPrice)}, sl={LogOptions.N(signal.StopLoss)}, tp={LogOptions.N(signal.TakeProfit)}, reason={signal.Reasoning}",
                             LastInferenceTimeMs, generationMeta);
 
-
+                        inferenceOutcome = "signal:" + signal.Action;
                         return signal;
                     }
 
@@ -753,6 +762,7 @@ public sealed class QwenModel : IAIModel
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
+                    inferenceOutcome = "cancelled";
                     throw;
                 }
                 catch (Exception ex)
@@ -765,6 +775,7 @@ public sealed class QwenModel : IAIModel
                 }
             }
 
+            inferenceOutcome = "inference-failure";
             AiLog.Warn("AI-EXHAUSTED", symbol,
                 $"все {maxAttempts} попыток не дали валидный сигнал — возвращаю Hold; последняя ошибка: {lastParseError ?? lastException?.Message ?? "-"}");
 
@@ -782,6 +793,11 @@ public sealed class QwenModel : IAIModel
         }
         finally
         {
+            totalSw.Stop();
+            AiLog.Inference(symbol, context.Role.ToString(), inferenceOutcome,
+                totalSw.Elapsed.TotalMilliseconds, queueSw.Elapsed.TotalMilliseconds,
+                attemptsUsed, ActiveBackend, EffectiveContextSize, LastInferenceTimeMs);
+
             _disableThinkingForRequest = false;
             _inferenceLock.Release();
         }

@@ -164,4 +164,85 @@ public static class LogGate
 
     /// <summary>Сброс памяти состояний (переинициализация логгера, рестарт движка).</summary>
     public static void Reset() => States.Clear();
+
+    // ------------------------------------------------------------------
+    // Phase 10: dedup шумных алертов с эскалацией.
+    //
+    // Обычный Pass повторяет неизменившееся состояние раз в HeartbeatSeconds — на суточном
+    // soak одинаковый EXTERNAL-DUST / DATA-STREAM-DIAG / OUTCOME execution-state печатается
+    // сотни раз и топит лог. Здесь интервал повтора растёт экспоненциально, пока состояние
+    // держится, но факт «проблема всё ещё есть» не теряется: каждая запись несёт repeats=N
+    // (сколько подавлено) и escalation=K (какая это ступень молчания).
+    // Изменение состояния всегда печатается немедленно и сбрасывает эскалацию.
+    // ------------------------------------------------------------------
+
+    private sealed class AlertState
+    {
+        public string? Payload;
+        public DateTime LastEmitUtc;
+        public int Suppressed;
+        public int Escalation;
+    }
+
+    private static readonly ConcurrentDictionary<string, AlertState> AlertStates = new(StringComparer.Ordinal);
+
+    /// <summary>Первый интервал повтора неизменившегося алерта, с.</summary>
+    public static int AlertBaseSeconds { get; set; } = 60;
+
+    /// <summary>Потолок интервала повтора, с (дальше — раз в этот интервал).</summary>
+    public static int AlertMaxSeconds { get; set; } = 3600;
+
+    /// <summary>
+    /// Пропустить алерт в лог? <paramref name="repeats"/> — сколько одинаковых событий подавлено
+    /// с прошлой записи, <paramref name="escalation"/> — ступень экспоненциального молчания (0 = новое состояние).
+    /// </summary>
+    public static bool PassAlert(string key, string payload, out int repeats, out int escalation)
+    {
+        repeats = 0;
+        escalation = 0;
+        if (HeartbeatSeconds < 0) return true; // подавление выключено оператором
+
+        var now = DateTime.UtcNow;
+        var state = AlertStates.GetOrAdd(key, _ => new AlertState());
+
+        lock (state)
+        {
+            var unchanged = string.Equals(state.Payload, payload, StringComparison.Ordinal);
+            if (unchanged)
+            {
+                var interval = AlertIntervalSeconds(state.Escalation);
+                if ((now - state.LastEmitUtc).TotalSeconds < interval)
+                {
+                    state.Suppressed++;
+                    return false;
+                }
+
+                repeats = state.Suppressed;
+                state.Escalation = Math.Min(state.Escalation + 1, 16);
+                escalation = state.Escalation;
+            }
+            else
+            {
+                repeats = state.Suppressed;
+                state.Escalation = 0;
+            }
+
+            state.Suppressed = 0;
+            state.Payload = payload;
+            state.LastEmitUtc = now;
+            return true;
+        }
+    }
+
+    /// <summary>Интервал до следующего повтора на ступени escalation: base·2^k, с потолком.</summary>
+    public static double AlertIntervalSeconds(int escalation)
+    {
+        var baseSeconds = Math.Max(1, AlertBaseSeconds);
+        var maxSeconds = Math.Max(baseSeconds, AlertMaxSeconds);
+        var factor = Math.Pow(2, Math.Clamp(escalation, 0, 16));
+        return Math.Min(maxSeconds, baseSeconds * factor);
+    }
+
+    /// <summary>Сброс эскалаций (рестарт движка/логгера).</summary>
+    public static void ResetAlerts() => AlertStates.Clear();
 }

@@ -1,0 +1,247 @@
+using System.Diagnostics;
+using System.Globalization;
+using AITradingSystem.Common.Configuration;
+using AITradingSystem.Common.Diagnostics;
+using AITradingSystem.Common.Logging;
+using AITradingSystem.Services.AI;
+using Microsoft.Extensions.Logging;
+
+namespace AITradingSystem.Services.Monitoring;
+
+/// <summary>
+/// Phase 3.1 / 10: телеметрия ресурсов и живости цикла для soak.
+///
+/// В логах 28–29.11 не было ни метрик памяти, ни перцентилей инференса, ни heartbeat итераций:
+/// «нет решений» нельзя было отличить от «процесс завис», а рост памяти — от разового пика.
+/// Сервис пишет одну строку RESOURCE-HEARTBEAT в системный канал каждые
+/// <see cref="TradingConfig.ResourceHeartbeatSeconds"/> секунд и поднимает три алерта:
+///   • LOOP-HEARTBEAT-MISSING — движок Running, но итераций цикла нет дольше порога;
+///   • MEMORY-GROWTH — устойчивый тренд working set выше порога МБ/час;
+///   • INFERENCE-P90-HIGH — p90 latency инференса выше заданного порога.
+///
+/// Алерты дедуплицируются с эскалацией (<see cref="LogGate.PassAlert"/>) и уходят в Telegram
+/// один раз на ступень, а не каждый heartbeat. Автоматического перезапуска здесь нет:
+/// контролируемый restart — отдельная задача Phase 10, и он не должен срабатывать по метрике.
+/// </summary>
+public sealed class ResourceHeartbeatService : IDisposable
+{
+    private readonly TradingConfig _config;
+    private readonly MetricsCollector _metrics;
+    private readonly TelegramAlertService _telegram;
+    private readonly ILogger<ResourceHeartbeatService> _logger;
+
+    private readonly List<(DateTime AtUtc, double WorkingSetMb)> _memorySamples = new();
+    private readonly object _sampleLock = new();
+    private CancellationTokenSource? _cts;
+    private Task? _loop;
+    private double _baselineWorkingSetMb;
+
+    /// <summary>Окно тренда памяти: не меньше 10 минут, иначе тренд — это шум GC.</summary>
+    private static readonly TimeSpan TrendWindow = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan TrendMinSpan = TimeSpan.FromMinutes(10);
+
+    public ResourceHeartbeatService(
+        TradingConfig config,
+        MetricsCollector metrics,
+        TelegramAlertService telegram,
+        ILogger<ResourceHeartbeatService> logger)
+    {
+        _config = config ?? throw new ArgumentNullException(nameof(config));
+        _metrics = metrics ?? throw new ArgumentNullException(nameof(metrics));
+        _telegram = telegram ?? throw new ArgumentNullException(nameof(telegram));
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+    }
+
+    /// <summary>Запустить heartbeat (идемпотентно). Вызывается на старте хоста, не кнопки торговли.</summary>
+    public void Start()
+    {
+        if (_config.ResourceHeartbeatSeconds <= 0)
+        {
+            TradeLog.Info("RESOURCE-HEARTBEAT-OFF", null, "телеметрия ресурсов выключена конфигом");
+            return;
+        }
+
+        if (_cts != null) return;
+
+        _cts = new CancellationTokenSource();
+        var token = _cts.Token;
+        _loop = Task.Run(() => RunAsync(token), token);
+    }
+
+    private async Task RunAsync(CancellationToken ct)
+    {
+        var interval = TimeSpan.FromSeconds(Math.Max(5, _config.ResourceHeartbeatSeconds));
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(interval, ct);
+                Emit();
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                // Телеметрия не имеет права уронить процесс или замолчать навсегда.
+                _logger.LogWarning(ex, "RESOURCE-HEARTBEAT: сбой сбора метрик ресурсов");
+            }
+        }
+    }
+
+    /// <summary>Один снимок ресурсов + проверка порогов. Внутренняя видимость для юнит-тестов.</summary>
+    internal void Emit()
+    {
+        var now = DateTime.UtcNow;
+        using var process = Process.GetCurrentProcess();
+        process.Refresh();
+
+        var workingSetMb = process.WorkingSet64 / 1048576d;
+        var privateMb = process.PrivateMemorySize64 / 1048576d;
+        var heapMb = GC.GetTotalMemory(forceFullCollection: false) / 1048576d;
+        var uptime = now - BuildInfo.ProcessStartUtc;
+
+        double trendMbPerHour;
+        lock (_sampleLock)
+        {
+            if (_baselineWorkingSetMb <= 0) _baselineWorkingSetMb = workingSetMb;
+            _memorySamples.Add((now, workingSetMb));
+            _memorySamples.RemoveAll(s => now - s.AtUtc > TrendWindow);
+            trendMbPerHour = ComputeTrendMbPerHour(_memorySamples);
+        }
+
+        var gpu = GpuProbe.Detect();
+        var latency = _metrics.GetInferencePercentiles();
+        var loopAge = _metrics.LastLoopIterationUtc is { } last
+            ? (now - last).TotalSeconds
+            : (double?)null;
+
+        Serilog.Log.ForContext("Channel", LogChannel.System).Information(
+            "RESOURCE-HEARTBEAT uptime_s={Uptime} working_set_mb={Ws} private_mb={Private} gc_heap_mb={Heap} " +
+            "ws_baseline_mb={Baseline} ws_trend_mb_per_h={Trend} handles={Handles} threads={Threads} " +
+            "gc_gen0={Gen0} gc_gen1={Gen1} gc_gen2={Gen2} vram_total_mb={VramTotal} vram_free_mb={VramFree} " +
+            "engine_running={Running} loop_iterations={Iterations} loop_age_s={LoopAge} loop_last_ms={LoopLast} loop_max_ms={LoopMax} " +
+            "inference_samples={Samples} inference_p50_ms={P50} inference_p90_ms={P90} inference_p99_ms={P99} inference_max_ms={InfMax} " +
+            "execution_queue_depth={Queue} build={Build}",
+            LogOptions.N(uptime.TotalSeconds), LogOptions.N(workingSetMb, "F1"), LogOptions.N(privateMb, "F1"),
+            LogOptions.N(heapMb, "F1"), LogOptions.N(_baselineWorkingSetMb, "F1"), LogOptions.N(trendMbPerHour, "F1"),
+            process.HandleCount, process.Threads.Count,
+            GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2),
+            gpu.VramTotalMb, gpu.VramFreeMb,
+            _metrics.EngineRunning, _metrics.LoopIterations,
+            loopAge.HasValue ? LogOptions.N(loopAge.Value, "F1") : "-",
+            LogOptions.N(_metrics.LastLoopDurationMs), LogOptions.N(_metrics.MaxLoopDurationMs),
+            latency.Samples, LogOptions.N(latency.P50), LogOptions.N(latency.P90),
+            LogOptions.N(latency.P99), LogOptions.N(latency.Max),
+            _metrics.ExecutionQueueDepth, BuildInfo.Hash);
+
+        CheckLoopLiveness(loopAge);
+        CheckMemoryTrend(trendMbPerHour, workingSetMb);
+        CheckInferenceLatency(latency);
+    }
+
+    private void CheckLoopLiveness(double? loopAgeSeconds)
+    {
+        if (!_metrics.EngineRunning) return;
+
+        var threshold = _config.LoopHeartbeatStallSeconds;
+        var stalled = loopAgeSeconds.HasValue
+            ? loopAgeSeconds.Value >= threshold
+            : (DateTime.UtcNow - BuildInfo.ProcessStartUtc).TotalSeconds >= threshold;
+        if (!stalled) return;
+
+        Alert("LOOP-HEARTBEAT-MISSING", "loop-heartbeat",
+            $"итераций основного цикла нет {(loopAgeSeconds.HasValue ? LogOptions.N(loopAgeSeconds.Value, "F0") + " с" : "с момента старта")} " +
+            $"при engine_running=true (порог {threshold} с) — торговый контур не работает, проверить REST/биржу/дедлоки",
+            error: true);
+    }
+
+    private void CheckMemoryTrend(double trendMbPerHour, double workingSetMb)
+    {
+        var limit = _config.MemoryGrowthAlertMbPerHour;
+        if (limit <= 0 || trendMbPerHour < limit) return;
+
+        Alert("MEMORY-GROWTH", "memory-growth",
+            $"working_set={LogOptions.N(workingSetMb, "F1")}MB тренд={LogOptions.N(trendMbPerHour, "F1")}MB/ч " +
+            $"порог={limit}MB/ч — soak требует плоского тренда памяти",
+            error: false);
+    }
+
+    private void CheckInferenceLatency(MetricsCollector.LatencyPercentiles latency)
+    {
+        var limit = _config.InferenceP90AlertMs;
+        if (limit <= 0 || latency.Samples < 5 || latency.P90 < limit) return;
+
+        Alert("INFERENCE-P90-HIGH", "inference-p90",
+            $"p90={LogOptions.N(latency.P90)}ms p99={LogOptions.N(latency.P99)}ms samples={latency.Samples} " +
+            $"порог={limit}ms — бюджет LLM-роли под вопросом",
+            error: false);
+    }
+
+    /// <summary>Один алерт на ступень эскалации: лог + Telegram, без повторов каждый heartbeat.</summary>
+    private void Alert(string code, string key, string detail, bool error)
+    {
+        if (!LogGate.PassAlert(key, code + "|" + detail, out var repeats, out var escalation)) return;
+
+        var payload = detail + (repeats > 0 ? $" repeats={repeats.ToString(CultureInfo.InvariantCulture)}" : string.Empty)
+                      + (escalation > 0 ? $" escalation={escalation.ToString(CultureInfo.InvariantCulture)}" : string.Empty);
+
+        if (error) TradeLog.Error(code, null, payload);
+        else TradeLog.Warn(code, null, payload);
+
+        _ = SafeSendAsync($"[{code}] {payload}");
+    }
+
+    private async Task SafeSendAsync(string message)
+    {
+        try { await _telegram.SendAlertAsync(message, "Warning"); }
+        catch (Exception ex) { _logger.LogDebug(ex, "RESOURCE-HEARTBEAT: Telegram-алерт не отправлен"); }
+    }
+
+    /// <summary>
+    /// Тренд working set по окну: наклон линейной регрессии, МБ/час.
+    /// Публичный для юнит-тестов — плоский тренд является критерием приёмки soak.
+    /// </summary>
+    public static double ComputeTrendMbPerHour(IReadOnlyList<(DateTime AtUtc, double WorkingSetMb)> samples)
+    {
+        if (samples.Count < 3) return 0;
+
+        var start = samples[0].AtUtc;
+        var spanHours = (samples[^1].AtUtc - start).TotalHours;
+        if (spanHours < TrendMinSpan.TotalHours) return 0;
+
+        double sumX = 0, sumY = 0, sumXy = 0, sumXx = 0;
+        foreach (var sample in samples)
+        {
+            var x = (sample.AtUtc - start).TotalHours;
+            var y = sample.WorkingSetMb;
+            sumX += x; sumY += y; sumXy += x * y; sumXx += x * x;
+        }
+
+        var n = samples.Count;
+        var denominator = n * sumXx - sumX * sumX;
+        if (Math.Abs(denominator) < 1e-9) return 0;
+
+        return (n * sumXy - sumX * sumY) / denominator;
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            _cts?.Cancel();
+            _loop?.Wait(TimeSpan.FromSeconds(2));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "RESOURCE-HEARTBEAT: остановка завершилась с исключением");
+        }
+        finally
+        {
+            _cts?.Dispose();
+            _cts = null;
+            _loop = null;
+        }
+    }
+}

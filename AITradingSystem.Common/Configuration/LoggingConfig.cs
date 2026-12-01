@@ -13,10 +13,44 @@ public sealed class LoggingConfig
     public bool WriteToFile { get; set; } = true;
 
     /// <summary>Максимальный размер одного лог-файла в МБ.</summary>
-    public int MaxFileSizeMb { get; set; } = 25;
+    public int MaxFileSizeMb { get; set; } = 50;
 
     /// <summary>Количество хранимых файлов на каждый приёмник (суточные и размерные роли вместе).</summary>
-    public int RetainedFileCount { get; set; } = 14;
+    public int RetainedFileCount { get; set; } = 30;
+
+    /// <summary>
+    /// Phase 3.1: отдельный бюджет канала exchange — при LogHttpTraffic он растёт быстрее всех
+    /// и первым вытесняет историю остальных каналов, если делит с ними общий лимит.
+    /// </summary>
+    public int ExchangeMaxFileSizeMb { get; set; } = 100;
+
+    /// <summary>Сколько файлов exchange хранить (суточный soak пересекает несколько суток).</summary>
+    public int ExchangeRetainedFileCount { get; set; } = 30;
+
+    /// <summary>
+    /// Phase 3.1: режим длительного прогона. Поднимает бюджеты ротации до soak-минимума
+    /// (файл ≥100 МБ, ≥48 файлов на канал; exchange ≥200 МБ / ≥60 файлов), чтобы 48–72 ч
+    /// не были перезаписаны ротацией. Значения оператора выше минимума сохраняются.
+    /// </summary>
+    public bool SoakMode { get; set; }
+
+    /// <summary>Phase 10: первый интервал повтора неизменившегося шумного алерта, с.</summary>
+    public int AlertEscalationBaseSeconds { get; set; } = 60;
+
+    /// <summary>Phase 10: потолок интервала повтора шумного алерта, с.</summary>
+    public int AlertEscalationMaxSeconds { get; set; } = 3600;
+
+    /// <summary>Эффективный размер файла канала с учётом SoakMode.</summary>
+    public int EffectiveMaxFileSizeMb(string channel) =>
+        channel == Logging.LogChannel.Exchange
+            ? SoakMode ? Math.Max(ExchangeMaxFileSizeMb, 200) : ExchangeMaxFileSizeMb
+            : SoakMode ? Math.Max(MaxFileSizeMb, 100) : MaxFileSizeMb;
+
+    /// <summary>Эффективное число хранимых файлов канала с учётом SoakMode.</summary>
+    public int EffectiveRetainedFileCount(string channel) =>
+        channel == Logging.LogChannel.Exchange
+            ? SoakMode ? Math.Max(ExchangeRetainedFileCount, 60) : ExchangeRetainedFileCount
+            : SoakMode ? Math.Max(RetainedFileCount, 48) : RetainedFileCount;
 
     /// <summary>
     /// Уровень для «шумных» каналов (HTTP-трафик, сырые ответы модели, промпты).
@@ -93,6 +127,18 @@ public sealed class LoggingConfig
 
         if (RetainedFileCount < 1 || RetainedFileCount > 365)
             throw new InvalidOperationException("RetainedFileCount должен быть в диапазоне [1; 365].");
+
+        if (ExchangeMaxFileSizeMb < 1 || ExchangeMaxFileSizeMb > 1000)
+            throw new InvalidOperationException("ExchangeMaxFileSizeMb должен быть в диапазоне [1; 1000].");
+
+        if (ExchangeRetainedFileCount < 1 || ExchangeRetainedFileCount > 365)
+            throw new InvalidOperationException("ExchangeRetainedFileCount должен быть в диапазоне [1; 365].");
+
+        if (AlertEscalationBaseSeconds < 1 || AlertEscalationBaseSeconds > 86400)
+            throw new InvalidOperationException("AlertEscalationBaseSeconds должен быть в диапазоне [1; 86400].");
+
+        if (AlertEscalationMaxSeconds < AlertEscalationBaseSeconds || AlertEscalationMaxSeconds > 604800)
+            throw new InvalidOperationException("AlertEscalationMaxSeconds должен быть ≥ AlertEscalationBaseSeconds и ≤ 604800.");
 
         if (MaxTextLength < 0 || MaxTextLength > 1_000_000)
             throw new InvalidOperationException("MaxTextLength должен быть в диапазоне [0; 1000000].");

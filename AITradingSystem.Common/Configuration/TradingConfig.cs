@@ -496,6 +496,27 @@ public sealed class TradingConfig
     /// <summary>Интервал основного цикла анализа, секунд.</summary>
     public int AnalysisIntervalSeconds { get; set; } = 5;
 
+    /// <summary>
+    /// Phase 3.1 / 10: период телеметрии ресурсов (working set/private bytes/handles/threads/VRAM,
+    /// перцентили latency инференса, живость цикла), секунд. 0 — выключить heartbeat.
+    /// </summary>
+    public int ResourceHeartbeatSeconds { get; set; } = 60;
+
+    /// <summary>
+    /// Phase 10: столько секунд без итерации основного цикла при работающем движке — алерт
+    /// LOOP-HEARTBEAT-MISSING (зависание видно в логе, а не только по отсутствию решений).
+    /// </summary>
+    public int LoopHeartbeatStallSeconds { get; set; } = 180;
+
+    /// <summary>
+    /// Phase 3.1: допустимый тренд working set, МБ/час. Плоский тренд — критерий soak;
+    /// устойчивый рост выше порога даёт MEMORY-GROWTH (утечка/накопление, а не разовый пик).
+    /// </summary>
+    public int MemoryGrowthAlertMbPerHour { get; set; } = 150;
+
+    /// <summary>Phase 3.1: порог p90 latency инференса, мс (0 — не алертить, только писать метрику).</summary>
+    public int InferenceP90AlertMs { get; set; } = 0;
+
     /// <summary>Максимум одновременно открытых позиций.</summary>
     public int MaxOpenPositions { get; set; } = 3;
 
@@ -670,6 +691,18 @@ public sealed class TradingConfig
 
         if (AnalysisIntervalSeconds < 1 || AnalysisIntervalSeconds > 3600)
             throw new InvalidOperationException("AnalysisIntervalSeconds должен быть в диапазоне [1; 3600].");
+
+        if (ResourceHeartbeatSeconds < 0 || ResourceHeartbeatSeconds > 3600)
+            throw new InvalidOperationException("ResourceHeartbeatSeconds должен быть в диапазоне [0; 3600].");
+
+        if (LoopHeartbeatStallSeconds < 10 || LoopHeartbeatStallSeconds > 86_400)
+            throw new InvalidOperationException("LoopHeartbeatStallSeconds должен быть в диапазоне [10; 86400].");
+
+        if (MemoryGrowthAlertMbPerHour < 0 || MemoryGrowthAlertMbPerHour > 100_000)
+            throw new InvalidOperationException("MemoryGrowthAlertMbPerHour должен быть в диапазоне [0; 100000].");
+
+        if (InferenceP90AlertMs < 0 || InferenceP90AlertMs > 3_600_000)
+            throw new InvalidOperationException("InferenceP90AlertMs должен быть в диапазоне [0; 3600000].");
 
         if (MaxOpenPositions < 1 || MaxOpenPositions > 32)
             throw new InvalidOperationException("MaxOpenPositions должен быть в диапазоне [1; 32].");

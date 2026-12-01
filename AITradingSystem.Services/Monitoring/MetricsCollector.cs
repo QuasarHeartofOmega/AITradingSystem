@@ -56,14 +56,85 @@ public sealed class MetricsCollector : IRestRateLimitMetrics
         {
             _inferenceTimes.Enqueue(timeMs);
 
-            // Храним только последние 100 значений
-            while (_inferenceTimes.Count > 100)
+            // Phase 3.1: 512 отсчётов — окно перцентилей для soak, а не только среднее.
+            while (_inferenceTimes.Count > InferenceSampleWindow)
             {
                 _inferenceTimes.Dequeue();
             }
 
             AverageInferenceTimeMs = _inferenceTimes.Count > 0 ? _inferenceTimes.Average() : 0d;
         }
+    }
+
+    /// <summary>Phase 3.1: размер окна перцентилей latency инференса.</summary>
+    public const int InferenceSampleWindow = 512;
+
+    /// <summary>Перцентили latency инференса по последним отсчётам (мс).</summary>
+    public readonly record struct LatencyPercentiles(int Samples, double P50, double P90, double P99, double Max);
+
+    /// <summary>
+    /// Снимок перцентилей. Считается по копии под локом: средняя latency скрывает хвост,
+    /// а именно хвост (p90/p99) определяет, укладывается ли Shadow/veto в бюджет.
+    /// </summary>
+    public LatencyPercentiles GetInferencePercentiles()
+    {
+        double[] samples;
+        lock (_lock) { samples = _inferenceTimes.ToArray(); }
+        if (samples.Length == 0) return new LatencyPercentiles(0, 0, 0, 0, 0);
+
+        Array.Sort(samples);
+        return new LatencyPercentiles(samples.Length,
+            Percentile(samples, 0.50), Percentile(samples, 0.90),
+            Percentile(samples, 0.99), samples[^1]);
+    }
+
+    /// <summary>Линейная интерполяция по отсортированной выборке (метод «inclusive»).</summary>
+    public static double Percentile(double[] sorted, double q)
+    {
+        if (sorted.Length == 0) return 0;
+        if (sorted.Length == 1) return sorted[0];
+
+        var pos = Math.Clamp(q, 0, 1) * (sorted.Length - 1);
+        var lower = (int)Math.Floor(pos);
+        var upper = Math.Min(lower + 1, sorted.Length - 1);
+        var weight = pos - lower;
+        return sorted[lower] + (sorted[upper] - sorted[lower]) * weight;
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 10: живость основного цикла. RESOURCE-HEARTBEAT читает эти значения и
+    // поднимает LOOP-HEARTBEAT-MISSING, если итераций нет при работающем движке.
+    // ------------------------------------------------------------------
+
+    /// <summary>Сколько итераций основного цикла завершено с момента старта.</summary>
+    public long LoopIterations { get; private set; }
+
+    /// <summary>Момент последней завершённой итерации (UTC); null — цикл ещё не проходил.</summary>
+    public DateTime? LastLoopIterationUtc { get; private set; }
+
+    /// <summary>Движок считает себя работающим (Running) — иначе простой цикла ожидаем.</summary>
+    public bool EngineRunning { get; private set; }
+
+    /// <summary>Длительность последней итерации, мс.</summary>
+    public double LastLoopDurationMs { get; private set; }
+
+    /// <summary>Максимальная длительность итерации с момента старта, мс.</summary>
+    public double MaxLoopDurationMs { get; private set; }
+
+    public void RecordLoopIteration(double durationMs)
+    {
+        lock (_lock)
+        {
+            LoopIterations++;
+            LastLoopIterationUtc = DateTime.UtcNow;
+            LastLoopDurationMs = durationMs;
+            if (durationMs > MaxLoopDurationMs) MaxLoopDurationMs = durationMs;
+        }
+    }
+
+    public void SetEngineRunning(bool running)
+    {
+        lock (_lock) { EngineRunning = running; }
     }
 
     /// <summary>

@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System.Globalization;
 using AITradingSystem.Common.Configuration;
 using AITradingSystem.Common.Logging;
@@ -180,9 +180,11 @@ public sealed class ExternalPositionService
             if (externalQty < minQty || externalQty <= 0m || price <= 0m || externalQty * price < minNotional)
             {
                 // Ниже фильтров/dust или без цены — видно как остаток, но не кандидат на ордер.
-                if (externalQty > 0m && !IsAlertSuppressed("dust:" + symbol))
+                if (externalQty > 0m)
                     TradeLog.Warn("EXTERNAL-DUST", symbol,
-                        $"external_qty={LogOptions.N(externalQty)} price={LogOptions.N(price)} minQty={LogOptions.N(minQty)} minNotional={LogOptions.N(minNotional)} — ниже порогов, подхват/ордер запрещены");
+                        $"external_qty={LogOptions.N(externalQty)} price={LogOptions.N(price)} minQty={LogOptions.N(minQty)} minNotional={LogOptions.N(minNotional)} — ниже порогов, подхват/ордер запрещены",
+                        gateKey: "external-dust:" + symbol,
+                        gatePayload: $"{externalQty}|{minQty}|{minNotional}|{price > 0m}");
                 _candidates.TryRemove(symbol, out _);
                 continue;
             }
@@ -658,6 +660,12 @@ public sealed class ExternalPositionService
     }
 
     /// <summary>Троттлинг алертов на ключ (символ+код). Побочный эффект — только при фактическом алерте.</summary>
+    /// <summary>
+    /// Phase 2.6: версия контракта external-lifecycle. Меняется при изменении правил
+    /// identity/подхвата/атрибуции — пишется в шапку прогона и в E1 GateVersions["external"].
+    /// </summary>
+    public const string ContractVersion = "1";
+
     private bool IsAlertSuppressed(string key)
     {
         var now = DateTime.UtcNow;

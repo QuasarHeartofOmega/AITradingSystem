@@ -1,8 +1,9 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AITradingSystem.Common.Configuration;
+using AITradingSystem.Common.Diagnostics;
 using AITradingSystem.Common.Logging;
 using AITradingSystem.Core.Models.Enums;
 using AITradingSystem.Core.Models.MarketData;
@@ -29,6 +30,15 @@ public sealed class E1Runtime
     private readonly ILogger<E1Runtime> _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private string _configHash = "unknown";
+
+    /// <summary>Phase 2.6: отпечаток бинарников прогона вместо литерала "unknown" в каждой записи E1.</summary>
+    private static string BuildHashValue => BuildInfo.Hash;
+
+    /// <summary>
+    /// Phase 2.6: версии контрактов/гейтов, которые определяют сравнимость бакетов решений.
+    /// Пишутся и в каждую запись ledger, и в стартовую шапку прогона.
+    /// </summary>
+    public static IReadOnlyDictionary<string, string> ContractVersions => GateVersions();
 
     /// <summary>
     /// Phase 1.5: evidence-запись, которая не смогла лечь в ledger. Биржевой факт уже применён
@@ -253,7 +263,7 @@ public sealed class E1Runtime
 
                 await _ledger.RecordFillAsync(new FillLedgerRecord
                 {
-                    RunId = RunId, ConfigHash = _configHash, BuildHash = "unknown",
+                    RunId = RunId, ConfigHash = _configHash, BuildHash = BuildHashValue,
                     Environment = Environment, AccountFingerprint = AccountFingerprint,
                     QuoteAsset = quote, Source = Source, Symbol = position.Symbol,
                     FillId = fillId,
@@ -356,7 +366,7 @@ public sealed class E1Runtime
     {
         RunId = RunId,
         ConfigHash = _configHash,
-        BuildHash = "unknown",
+        BuildHash = BuildHashValue,
         Environment = Environment,
         AccountFingerprint = AccountFingerprint,
         QuoteAsset = QuoteOf(symbol),
@@ -395,7 +405,7 @@ public sealed class E1Runtime
         await _journal.RecordAsync(intent, ct);
         await RecordOutcomeAsync(new OutcomeLedgerRecord
         {
-            RunId = RunId, ConfigHash = _configHash, BuildHash = "unknown",
+            RunId = RunId, ConfigHash = _configHash, BuildHash = BuildHashValue,
             Environment = Environment, AccountFingerprint = AccountFingerprint,
             QuoteAsset = QuoteOf(signal.Symbol), Source = Source, Symbol = signal.Symbol,
             LifecycleId = intentId, EntryIntentId = intentId, DecisionId = decisionId,
@@ -423,7 +433,7 @@ public sealed class E1Runtime
         {
             await RecordOutcomeAsync(new OutcomeLedgerRecord
             {
-                RunId = RunId, ConfigHash = _configHash, BuildHash = "unknown",
+                RunId = RunId, ConfigHash = _configHash, BuildHash = BuildHashValue,
                 Environment = Environment, AccountFingerprint = AccountFingerprint,
                 QuoteAsset = QuoteOf(intent.Symbol), Source = Source, Symbol = intent.Symbol,
                 LifecycleId = intent.EntryIntentId!, EntryIntentId = intent.EntryIntentId!,
@@ -557,7 +567,7 @@ public sealed class E1Runtime
 
                 await _ledger.RecordFillAsync(new FillLedgerRecord
                 {
-                    RunId = RunId, ConfigHash = _configHash, BuildHash = "unknown",
+                    RunId = RunId, ConfigHash = _configHash, BuildHash = BuildHashValue,
                     Environment = Environment, AccountFingerprint = AccountFingerprint,
                     QuoteAsset = quote, Source = Source, Symbol = order.Symbol,
                     FillId = $"exchange:{order.BinanceOrderId}:{t.Id}",
@@ -630,7 +640,7 @@ public sealed class E1Runtime
                 if ((await _ledger.LoadFillsAsync(ct)).Any(f => f.FillId == fillId)) return;
                 await _ledger.RecordFillAsync(new FillLedgerRecord
                 {
-                    RunId = RunId, ConfigHash = _configHash, BuildHash = "unknown",
+                    RunId = RunId, ConfigHash = _configHash, BuildHash = BuildHashValue,
                     Environment = Environment, AccountFingerprint = AccountFingerprint,
                     QuoteAsset = quote, Source = Source, Symbol = report.Symbol,
                     FillId = fillId,
@@ -712,7 +722,7 @@ public sealed class E1Runtime
                 {
                     await RecordOutcomeAsync(new OutcomeLedgerRecord
                     {
-                        RunId = RunId, ConfigHash = _configHash, BuildHash = "unknown",
+                        RunId = RunId, ConfigHash = _configHash, BuildHash = BuildHashValue,
                         Environment = Environment, AccountFingerprint = AccountFingerprint,
                         QuoteAsset = QuoteOf(intent.Symbol), Source = Source, Symbol = intent.Symbol,
                         LifecycleId = intent.EntryIntentId, EntryIntentId = intent.EntryIntentId,
@@ -787,7 +797,7 @@ public sealed class E1Runtime
 
         await _ledger.RecordFillAsync(new FillLedgerRecord
         {
-            RunId = RunId, ConfigHash = _configHash, BuildHash = "unknown",
+            RunId = RunId, ConfigHash = _configHash, BuildHash = BuildHashValue,
             Environment = Environment, AccountFingerprint = AccountFingerprint,
             QuoteAsset = quote, Source = Source, Symbol = order.Symbol,
             FillId = $"{evidence}:{order.ClientOrderId}:{order.ExecutedQuantity.ToString(CultureInfo.InvariantCulture)}",
@@ -845,7 +855,7 @@ public sealed class E1Runtime
 
         await RecordOutcomeAsync(new OutcomeLedgerRecord
         {
-            RunId = RunId, ConfigHash = _configHash, BuildHash = "unknown",
+            RunId = RunId, ConfigHash = _configHash, BuildHash = BuildHashValue,
             Environment = Environment, AccountFingerprint = AccountFingerprint,
             QuoteAsset = QuoteOf(p.Symbol), Source = Source, Symbol = p.Symbol,
             LifecycleId = p.Id, EntryIntentId = p.E1EntryIntentId, PositionId = p.Id,
@@ -1115,6 +1125,9 @@ public sealed class E1Runtime
     private static Dictionary<string, string> GateVersions() => new()
     {
         ["e1"] = "1", ["risk"] = "1", ["liquidity"] = "1", ["portfolio"] = "1", ["symbol-policy"] = "1",
+        // Phase 2.6: версия external-lifecycle контракта (Blocker 7/8) — бакеты до и после
+        // chunked myTrades / canonical identity несравнимы.
+        ["external"] = ExternalPositionService.ContractVersion,
         // 1.6: версия формул индикаторов. В записях до фикса ключа нет (v1) —
         // такие бакеты решений несравнимы с собранными на v2.
         ["indicators"] = AITradingSystem.Core.Indicators.IndicatorFormulaVersion.Version

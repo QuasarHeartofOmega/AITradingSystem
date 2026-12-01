@@ -1,4 +1,4 @@
-using System.Text;
+﻿using System.Text;
 using System.Windows;
 using System.Windows.Threading;
 using AITradingSystem.Common.Configuration;
@@ -150,6 +150,9 @@ public partial class App : Application
                         sp.GetRequiredService<MetricsCollector>());
                     // P1.8: независимый мониторинг дрейфа часов + алерты.
                     services.AddSingleton<ClockDriftMonitor>();
+                    // Phase 3.1/10: телеметрия ресурсов и живости цикла под soak
+                    // (working set/private bytes/handles/VRAM, перцентили инференса, LOOP-HEARTBEAT).
+                    services.AddSingleton<ResourceHeartbeatService>();
                     // P2.4: подбор порога MinConfidence по expectancy после издержек на истории.
                     services.AddSingleton<ConfidenceThresholdTuner>();
 
@@ -164,6 +167,9 @@ public partial class App : Application
             await _host.StartAsync();
             // Read-only опрос аккаунта не зависит от кнопки запуска торговли.
             _host.Services.GetRequiredService<ExchangeAccountService>().Start();
+            // Phase 3.1: heartbeat ресурсов пишется с момента старта процесса — включая окно
+            // до нажатия «Старт», иначе тренд памяти soak начинается с середины прогона.
+            _host.Services.GetRequiredService<ResourceHeartbeatService>().Start();
 
             var mainWindow = _host.Services.GetRequiredService<MainWindow>();
 

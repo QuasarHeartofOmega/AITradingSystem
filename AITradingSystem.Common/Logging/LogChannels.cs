@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Text.RegularExpressions;
 using Serilog;
 using Serilog.Events;
@@ -195,9 +195,26 @@ public static class AiLog
         Ch.Warning("AI-RETRY symbol={Symbol} attempt={Attempt} — {Reason}", symbol, attempt, reason);
     }
 
-    /// <summary>Событие загрузки/конфигурации модели (backend, ctx, offload, KV).</summary>
-    public static void Backend(string message)
+    /// <summary>
+    /// Phase 2.6 / 3.1: одна строка на каждый инференс — независимо от LogPrompts/LogAiResponses.
+    ///
+    /// В логах 28–29.11 ai-файл содержал только загрузку модели: тела промптов/ответов пишутся
+    /// на Debug и могут быть выключены оператором, поэтому канала для измерения latency/пользы
+    /// не оставалось. AI-INFERENCE — уровень Information, всегда включён, без текста промпта:
+    /// его достаточно, чтобы посчитать p50/p90/p99, долю отказов и очередь ожидания модели.
+    /// </summary>
+    public static void Inference(string symbol, string role, string outcome, double elapsedMs,
+        double queueWaitMs, int attempts, string backend, int contextSize, double lastGenerationMs)
     {
+        Ch.Information(
+            "AI-INFERENCE symbol={Symbol} role={Role} outcome={Outcome} elapsed_ms={Elapsed} queue_wait_ms={Queue} " +
+            "attempts={Attempts} generation_ms={Generation} backend={Backend} ctx={Ctx}",
+            symbol, role, outcome, LogOptions.N(elapsedMs), LogOptions.N(queueWaitMs),
+            attempts, LogOptions.N(lastGenerationMs), backend, contextSize);
+    }
+
+    /// <summary>Событие загрузки/конфигурации модели (backend, ctx, offload, KV).</summary>
+    public static void Backend(string message)    {
         var text = message ?? string.Empty;
 
         if (text.StartsWith("[native", StringComparison.Ordinal))
@@ -382,14 +399,33 @@ public static class ExchangeLog
     public static void Info(string code, string? symbol, string detail) =>
         Write(LogEventLevel.Information, code, symbol, detail, null);
 
-    public static void Warn(string code, string? symbol, string detail, Exception? ex = null, string? gateKey = null)
+    public static void Warn(string code, string? symbol, string detail, Exception? ex = null,
+        string? gateKey = null, string? gatePayload = null)
     {
-        if (gateKey is not null && !LogGate.Pass(gateKey, detail, out _)) return;
-        Write(LogEventLevel.Warning, code, symbol, detail, ex);
+        // Phase 10: повторяющийся алерт живёт по экспоненциальному расписанию, а не каждые 300 с.
+        // gatePayload — структурное состояние (без «живых» чисел вроде цены/возраста):
+        // иначе тикающая цена делала бы каждый повтор «новым событием» и dedup не работал.
+        if (gateKey is not null && !LogGate.PassAlert(gateKey, gatePayload ?? detail, out var repeats, out var escalation)) return;
+        if (gateKey is null)
+        {
+            Write(LogEventLevel.Warning, code, symbol, detail, ex);
+            return;
+        }
+
+        Write(LogEventLevel.Warning, code, symbol, detail + ExchangeLog.AlertTag(repeats, escalation), ex);
     }
 
-    public static void Error(string code, string? symbol, string detail, Exception? ex = null) =>
+    public static void Error(string code, string? symbol, string detail, Exception? ex = null, string? gateKey = null)
+    {
+        if (gateKey is not null)
+        {
+            if (!LogGate.PassAlert(gateKey, detail, out var repeats, out var escalation)) return;
+            Write(LogEventLevel.Error, code, symbol, detail + ExchangeLog.AlertTag(repeats, escalation), ex);
+            return;
+        }
+
         Write(LogEventLevel.Error, code, symbol, detail, ex);
+    }
 
     private static void Write(LogEventLevel level, string code, string? symbol, string detail, Exception? ex)
     {
@@ -398,6 +434,13 @@ public static class ExchangeLog
     }
 
     internal static string Repeats(int repeats) => repeats > 0 ? $" repeats={repeats}" : string.Empty;
+
+    /// <summary>Phase 10: хвост дедуплицированного алерта — сколько повторов съедено и какая ступень молчания.</summary>
+    internal static string AlertTag(int repeats, int escalation)
+    {
+        var tag = Repeats(repeats);
+        return escalation > 0 ? tag + $" escalation={escalation}" : tag;
+    }
 }
 
 /// <summary>Новостные провайдеры и контекст для модели. Файл logs/news-YYYYMMDD.log.</summary>
@@ -509,14 +552,40 @@ public static class TradeLog
     public static void Rejected(string symbol, string stage, string reason, Exception? ex = null)
     {
         var key = $"rejected:{symbol}:{stage}";
+
+        // Phase 10: «залипшие» отказы (execution-state/data/liquidity) повторяются каждый обход
+        // символов. Их человеческий лог уходит в экспоненциальное молчание; полный машинный
+        // след каждого решения остаётся в E1 ledger — там ничего не подавляется.
+        if (EscalatingStages.Contains(stage))
+        {
+            // Возраст/счётчики внутри причины тикают каждую секунду («execution-state-stale:37s»).
+            // Для dedup сравниваем форму состояния, а не тикающие числа.
+            var state = VolatileNumbers.Replace(reason, "#");
+            if (!LogGate.PassAlert(key, state, out var alertRepeats, out var escalation)) return;
+            Ch.Write(StageLevel(stage), ex, "OUTCOME symbol={Symbol} verdict=ОТКАЗ stage={Stage}{Repeats} — {Reason}",
+                symbol, stage, ExchangeLog.AlertTag(alertRepeats, escalation), reason);
+            return;
+        }
+
         if (!LogGate.Pass(key, reason, out var repeats)) return;
 
-        var level = ErrorStages.Contains(stage) ? LogEventLevel.Error
-            : AlarmStages.Contains(stage) ? LogEventLevel.Warning
-            : LogEventLevel.Information;
-        Ch.Write(level, ex, "OUTCOME symbol={Symbol} verdict=ОТКАЗ stage={Stage}{Repeats} — {Reason}",
+        Ch.Write(StageLevel(stage), ex, "OUTCOME symbol={Symbol} verdict=ОТКАЗ stage={Stage}{Repeats} — {Reason}",
             symbol, stage, ExchangeLog.Repeats(repeats), reason);
     }
+
+    /// <summary>Phase 10: тикающие числа в причине отказа не делают повтор новым событием.</summary>
+    private static readonly Regex VolatileNumbers = new(@"\d+", RegexOptions.Compiled);
+
+    /// <summary>Phase 10: стадии, чей повтор — это одно и то же состояние, а не новое событие.</summary>
+    private static readonly HashSet<string> EscalatingStages = new(StringComparer.Ordinal)
+    {
+        "execution-state", "data", "liquidity"
+    };
+
+    private static LogEventLevel StageLevel(string stage) =>
+        ErrorStages.Contains(stage) ? LogEventLevel.Error
+        : AlarmStages.Contains(stage) ? LogEventLevel.Warning
+        : LogEventLevel.Information;
 
     public static void Balance(string mode, decimal cash, decimal equity, decimal drawdownPercent)
     {
@@ -737,15 +806,25 @@ public static class TradeLog
         int requiredClosedCandles,
         bool indicatorsReady)
     {
+        // Phase 10: dedup по СТРУКТУРНОМУ состоянию стрима. Возрасты сообщений меняются каждую
+        // секунду и не должны делать каждый вызов «новым событием»: молчащая пара печатается
+        // по экспоненциальному расписанию, пока набор фактов (подписка/ack/пустые сообщения/
+        // готовность индикаторов) не изменится.
+        var state = string.Join('|', reason, silentTarget,
+            klineSubscribed, klineAck, klineEmpty > 0, depthSubscribed, depthAck, depthEmpty > 0,
+            acceptedClosedCandles >= requiredClosedCandles, indicatorsReady);
+        if (!LogGate.PassAlert("data-stream-diag:" + symbol, state, out var repeats, out var escalation)) return;
+
         Ch.Warning(
             "DATA-STREAM-DIAG symbol={Symbol} reason={Reason} silent_target={Target} " +
             "kline_msgs={KMsgs} kline_last_age_s={KAge} kline_empty={KEmpty} kline_subscribed={KSub} kline_subscribes={KReq} kline_ack={KAck} " +
             "depth_msgs={DMsgs} depth_last_age_s={DAge} depth_empty={DEmpty} depth_subscribed={DSub} depth_subscribes={DReq} depth_ack={DAck} " +
-            "candles={Candles}/{Required} indicators_ready={Ready}",
+            "candles={Candles}/{Required} indicators_ready={Ready}{Repeats}",
             symbol, reason, silentTarget,
             klineMessages, StreamAge(klineAgeSeconds), klineEmpty, klineSubscribed, klineSubscribeRequests, klineAck,
             depthMessages, StreamAge(depthAgeSeconds), depthEmpty, depthSubscribed, depthSubscribeRequests, depthAck,
-            acceptedClosedCandles, requiredClosedCandles, indicatorsReady);
+            acceptedClosedCandles, requiredClosedCandles, indicatorsReady,
+            ExchangeLog.AlertTag(repeats, escalation));
     }
 
     /// <summary>P0.3a: возраст последнего сообщения стрима; "-" означает, что сообщений не было ни разу.</summary>

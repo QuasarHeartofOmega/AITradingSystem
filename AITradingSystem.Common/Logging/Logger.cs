@@ -1,3 +1,4 @@
+﻿using System.Globalization;
 using Serilog;
 using Serilog.Core;
 using Serilog.Events;
@@ -87,8 +88,8 @@ public static class Logger
                         formatter: new UnifiedLogFormatter(),
                         path: Path.Combine(config.LogPath, "trading-.log"),
                         rollingInterval: RollingInterval.Day,
-                        retainedFileCountLimit: config.RetainedFileCount,
-                        fileSizeLimitBytes: (long)config.MaxFileSizeMb * 1024 * 1024,
+                        retainedFileCountLimit: config.EffectiveRetainedFileCount(LogChannel.System),
+                        fileSizeLimitBytes: (long)config.EffectiveMaxFileSizeMb(LogChannel.System) * 1024 * 1024,
                         rollOnFileSizeLimit: true,
                         shared: true));
 
@@ -114,10 +115,31 @@ public static class Logger
             _initialized = true;
 
             Log.Information(
-                "LOGGER-START level={Level} diagnostics={Diagnostics} path={Path} http_bodies={Bodies} state_heartbeat_s={Heartbeat} channels={Channels}",
+                "LOGGER-START level={Level} diagnostics={Diagnostics} path={Path} http_bodies={Bodies} state_heartbeat_s={Heartbeat} " +
+                "channels={Channels} soak={Soak} rotation_mb={FileMb} retained={Retained} exchange_mb={ExchangeMb} exchange_retained={ExchangeRetained} " +
+                "alert_base_s={AlertBase} alert_max_s={AlertMax}",
                 config.MinimumLevel, config.DiagnosticsLevel, Path.GetFullPath(config.LogPath),
                 LogOptions.EffectiveHttpBodyMode, config.StateHeartbeatSeconds,
-                config.SeparateChannelFiles ? "system/trade/exchange/ai/ai-native/news" : "system/trade");
+                config.SeparateChannelFiles ? "system/trade/exchange/ai/ai-native/news" : "system/trade",
+                config.SoakMode,
+                config.EffectiveMaxFileSizeMb(LogChannel.System), config.EffectiveRetainedFileCount(LogChannel.System),
+                config.EffectiveMaxFileSizeMb(LogChannel.Exchange), config.EffectiveRetainedFileCount(LogChannel.Exchange),
+                config.AlertEscalationBaseSeconds, config.AlertEscalationMaxSeconds);
+
+            // Phase 2.6: шапка прогона во всех каналах сразу — даже если движок ещё не стартовал
+            // и эффективный список пар неизвестен. Полная шапка (universe/gates) пишется на engine-start.
+            RunHeaderLog.Emit("boot", new Dictionary<string, string>
+            {
+                ["log_path"] = Path.GetFullPath(config.LogPath),
+                ["log_level"] = config.MinimumLevel,
+                ["diagnostics_level"] = config.DiagnosticsLevel,
+                ["soak_mode"] = config.SoakMode ? "true" : "false",
+                ["rotation_mb"] = config.EffectiveMaxFileSizeMb(LogChannel.System).ToString(CultureInfo.InvariantCulture),
+                ["retained_files"] = config.EffectiveRetainedFileCount(LogChannel.System).ToString(CultureInfo.InvariantCulture),
+                ["exchange_rotation_mb"] = config.EffectiveMaxFileSizeMb(LogChannel.Exchange).ToString(CultureInfo.InvariantCulture),
+                ["os"] = Environment.OSVersion.VersionString,
+                ["runtime"] = Environment.Version.ToString()
+            });
         }
     }
 
@@ -145,8 +167,8 @@ public static class Logger
                 formatter: new UnifiedLogFormatter(),
                 path: Path.Combine(config.LogPath, fileName),
                 rollingInterval: RollingInterval.Day,
-                retainedFileCountLimit: config.RetainedFileCount,
-                fileSizeLimitBytes: (long)config.MaxFileSizeMb * 1024 * 1024,
+                retainedFileCountLimit: config.EffectiveRetainedFileCount(channel),
+                fileSizeLimitBytes: (long)config.EffectiveMaxFileSizeMb(channel) * 1024 * 1024,
                 rollOnFileSizeLimit: true,
                 restrictedToMinimumLevel: channelLevel,
                 shared: true));
@@ -180,7 +202,11 @@ public static class Logger
         LogOptions.MaskSecrets = config.MaskSecrets;
 
         LogGate.HeartbeatSeconds = config.StateHeartbeatSeconds;
+        LogGate.AlertBaseSeconds = config.AlertEscalationBaseSeconds;
+        LogGate.AlertMaxSeconds = config.AlertEscalationMaxSeconds;
         LogGate.Reset();
+        LogGate.ResetAlerts();
+        RunHeaderLog.Reset();
     }
 
     /// <summary>Корректное завершение работы логгера.</summary>
