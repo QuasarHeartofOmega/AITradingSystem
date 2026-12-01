@@ -189,7 +189,8 @@ public partial class TradingViewModel : ObservableObject
 		}
 	}
 
-	/// <summary>Phase 1.7: перечитать кандидатов из движка (событие или обновление аккаунта).</summary>	public void RefreshExternalCandidates()
+	/// <summary>Phase 1.7: перечитать кандидатов из движка (событие или обновление аккаунта).</summary>
+	public void RefreshExternalCandidates()
 	{
 		var manual = ExternalCandidates.ToDictionary(r => r.Symbol, r => r.ManualEntryPrice, StringComparer.OrdinalIgnoreCase);
 		ExternalCandidates.Clear();
