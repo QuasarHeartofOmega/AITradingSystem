@@ -33,6 +33,7 @@ public sealed class ExternalPositionService
     private readonly IBinanceRestClient _rest;
     private readonly PositionManager _positions;
     private readonly JsonExternalPositionLedger _ledger;
+    private readonly MyTradesHistoryReader _history;
     private readonly ILogger<ExternalPositionService> _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
     // Отдельный шлюз инициализации: ObserveAsync вызывается в том числе изнутри ReconcileAsync,
@@ -74,6 +75,7 @@ public sealed class ExternalPositionService
         _rest = rest;
         _positions = positions;
         _ledger = ledger;
+        _history = new MyTradesHistoryReader(rest);
         _logger = logger;
     }
 
@@ -185,7 +187,18 @@ public sealed class ExternalPositionService
                 continue;
             }
 
-            var (entry, basis, evidence, firstTrade) = await ReconstructEntryAsync(symbol, externalQty, price, managed, ct);
+            // Blocker 8: только что закрытый объём не может стать кандидатом снова из stale balance.
+            if (!await AllowReadoptionAsync(symbol, externalQty, step, ct))
+            {
+                _candidates.TryRemove(symbol, out _);
+                continue;
+            }
+
+            var reconstruction = await ReconstructEntryAsync(symbol, externalQty, price, managed, ct);
+            var entry = reconstruction.EntryPrice;
+            var basis = reconstruction.Basis;
+            var evidence = reconstruction.Evidence;
+            var firstTrade = reconstruction.FirstTradeUtc;
             var atr = _atrAccessor?.Invoke(symbol) ?? entry * 0.02m;
             if (atr <= 0m) atr = entry * 0.02m;
             var sl = entry - (decimal)_config.StopLossAtrMultiplier * atr;
@@ -206,6 +219,9 @@ public sealed class ExternalPositionService
                 ProposedTakeProfit = tp,
                 EntryBasis = basis,
                 EntryEvidence = evidence,
+                EntryFills = reconstruction.Fills,
+                EntryHistoryComplete = reconstruction.HistoryComplete,
+                EntryCoveredQuantity = reconstruction.CoveredQuantity,
                 FirstExternalTradeUtc = firstTrade,
                 HasExternalOpenOrders = hasExternalOrders,
                 IsReleased = isReleased,
@@ -430,45 +446,215 @@ public sealed class ExternalPositionService
         finally { _gate.Release(); }
     }
 
-    private async Task<(decimal Entry, string Basis, string Evidence, DateTime? FirstTrade)> ReconstructEntryAsync(
+    /// <summary>
+    /// Blocker 8: реконструкция входа external-остатка. Lookback читается окнами ≤24 ч
+    /// (Binance -1127), насыщенное окно дробится, трейды дедуплицируются по id.
+    /// Fallback на mark-price допустим только после исчерпания истории и помечается явно.
+    /// Возвращает и сами биржевые покупки: они становятся entry-evidence в E1, без неё
+    /// терминальный exit не может дать validated net outcome.
+    /// </summary>
+    private async Task<ExternalEntryReconstruction> ReconstructEntryAsync(
         string symbol, decimal externalQty, decimal markPrice, decimal managedQty, CancellationToken ct)
     {
-        var now = DateTimeOffset.UtcNow;
+        var now = DateTime.UtcNow;
         var start = now.AddHours(-_config.ExternalAdoptionLookbackHours);
+        var botOrderIds = BotOrderIdsFor(symbol);
         try
         {
-            var trades = await _rest.GetMyTradesAsync(symbol, startTime: start.ToUnixTimeMilliseconds(),
-                endTime: now.ToUnixTimeMilliseconds(), limit: 1000, ct: ct);
-            var botOrderIds = _positions.GetOpenPositions()
-                .Where(p => p.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase) && long.TryParse(p.OpeningOrderId, out _))
-                .Select(p => long.Parse(p.OpeningOrderId, CultureInfo.InvariantCulture))
-                .ToHashSet();
-            // Закрытые позиции бота тоже не должны загрязнять VWAP ручного остатка:
-            // их orderId хранятся в durable-леджере (RememberBotOrderAsync).
-            lock (_stateLock)
+            var history = await _history.ReadAsync(symbol, start, now,
+                _config.ExternalMyTradesWindowHours, _config.ExternalMyTradesMaxRequests, ct);
+            var buys = history.Trades.Where(t => t.IsBuyer && !botOrderIds.Contains(t.OrderId)).ToList();
+            var fills = buys.Select(t => new ExternalEntryFill
             {
-                if (_state.BotOrderIds.TryGetValue(symbol, out var remembered))
-                    botOrderIds.UnionWith(remembered);
-            }
-            var buys = trades.Where(t => t.IsBuyer && !botOrderIds.Contains(t.OrderId)).ToList();
-            var qty = buys.Sum(t => Dec(t.Quantity));
-            var quote = buys.Sum(t => Dec(t.Price) * Dec(t.Quantity));
+                OrderId = t.OrderId,
+                TradeId = t.Id,
+                Price = Dec(t.Price),
+                Quantity = Dec(t.Quantity),
+                Fee = Dec(t.Commission),
+                FeeAsset = t.CommissionAsset ?? string.Empty,
+                TimeUtc = DateTimeOffset.FromUnixTimeMilliseconds(t.Time).UtcDateTime,
+                IsMaker = t.IsMaker
+            }).Where(f => f.Quantity > 0m && f.Price > 0m).ToList();
+
+            var qty = fills.Sum(f => f.Quantity);
+            var quote = fills.Sum(f => f.Price * f.Quantity);
+            var evidence = history.Evidence +
+                $" buys={fills.Count} qty={LogOptions.N(qty)} bot_orders_excluded={botOrderIds.Count} " +
+                $"ids={string.Join(",", fills.Take(20).Select(f => f.TradeId))}";
+
             if (qty > 0m && quote > 0m)
             {
                 var vwap = quote / qty;
-                var complete = qty >= externalQty * 0.999m;
-                var evidence = $"myTrades[{start:O}..{now:O}] buys={buys.Count} qty={LogOptions.N(qty)} vwap={LogOptions.N(vwap)} ids={string.Join(",", buys.Take(20).Select(t => t.Id))}";
-                return complete
-                    ? (vwap, "mytrades-vwap", evidence, buys.Count > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(buys.Min(t => t.Time)).UtcDateTime : null)
-                    : (markPrice, "mark-price-estimate", evidence + " incomplete-cover-fallback-mark", null);
+                // Покрытие считается только по дочитанной истории: неполное окно не имеет права
+                // молча объявить VWAP точным (и наоборот — не должно сразу сдаваться в estimate).
+                var covered = qty >= externalQty * 0.999m;
+                var complete = covered && history.IsComplete;
+                if (!complete && !IsAlertSuppressed("entry-incomplete:" + symbol))
+                    TradeLog.Warn("EXTERNAL-ENTRY-INCOMPLETE", symbol,
+                        $"qty={LogOptions.N(externalQty)} history_qty={LogOptions.N(qty)} complete={history.IsComplete} — история не покрывает объём, entry остаётся оценочным");
+                return new ExternalEntryReconstruction
+                {
+                    EntryPrice = complete ? vwap : markPrice,
+                    Basis = complete ? "mytrades-vwap" : "mark-price-estimate",
+                    Evidence = evidence + (complete ? string.Empty : " incomplete-cover-fallback-mark"),
+                    FirstTradeUtc = fills.Count > 0 ? fills.Min(f => f.TimeUtc) : null,
+                    Fills = fills,
+                    CoveredQuantity = qty,
+                    HistoryComplete = history.IsComplete,
+                    VwapPrice = vwap
+                };
             }
+            if (!IsAlertSuppressed("entry-empty:" + symbol))
+                TradeLog.Warn("EXTERNAL-ENTRY-ESTIMATED", symbol,
+                    $"{history.Evidence} — покупок оператора в истории нет, entry=mark-price (оценочный)");
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "myTrades lookback failed for {Symbol}; fallback mark-price", symbol);
+            _logger.LogWarning(ex, "myTrades chunked lookback failed for {Symbol}; fallback mark-price", symbol);
         }
-        return (markPrice, "mark-price-estimate", $"mark-price fallback at {now:O}; myTrades unavailable/empty in {_config.ExternalAdoptionLookbackHours}h", null);
+        return new ExternalEntryReconstruction
+        {
+            EntryPrice = markPrice,
+            Basis = "mark-price-estimate",
+            Evidence = $"mark-price fallback at {now:O}; chunked myTrades unavailable/empty in {_config.ExternalAdoptionLookbackHours}h",
+            HistoryComplete = false
+        };
+    }
+
+    /// <summary>Собственные orderId бота по символу: открытые позиции + durable-журнал закрытых.</summary>
+    private HashSet<long> BotOrderIdsFor(string symbol)
+    {
+        var ids = _positions.GetOpenPositions()
+            .Where(p => p.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase) && long.TryParse(p.OpeningOrderId, out _))
+            .Select(p => long.Parse(p.OpeningOrderId, CultureInfo.InvariantCulture))
+            .ToHashSet();
+        lock (_stateLock)
+        {
+            if (_state.BotOrderIds.TryGetValue(symbol, out var remembered))
+                ids.UnionWith(remembered);
+        }
+        return ids;
+    }
+
+    /// <summary>
+    /// Blocker 8: терминальное закрытие external/Mixed lifecycle запоминается durable.
+    /// Вызывается движком в момент применения терминального факта (до записи evidence).
+    /// </summary>
+    public async Task NoteTerminalCloseAsync(Position position, decimal closedQuantity, long exitOrderId,
+        string reason, CancellationToken ct = default)
+    {
+        if (position == null || !position.HasExternalOwnership || closedQuantity <= 0m) return;
+        if (!_initialized) await InitializeAsync(ct);
+        await _initGate.WaitAsync(ct);
+        try
+        {
+            lock (_stateLock)
+            {
+                _state.TerminalCloses[position.Symbol] = new ExternalTerminalCloseRecord
+                {
+                    Symbol = position.Symbol,
+                    LifecycleId = position.Id,
+                    ClosedQuantity = closedQuantity,
+                    ExchangeTotalAtClose = Math.Max(0m, position.ExternalObservedTotal - closedQuantity),
+                    ExitOrderId = exitOrderId,
+                    ClosedAtUtc = DateTime.UtcNow,
+                    Reason = reason
+                };
+                // Собственный exit-ордер бота не должен попасть в реконструкцию следующего входа.
+                if (exitOrderId > 0)
+                {
+                    if (!_state.BotOrderIds.TryGetValue(position.Symbol, out var set))
+                    {
+                        set = new HashSet<long>();
+                        _state.BotOrderIds[position.Symbol] = set;
+                    }
+                    set.Add(exitOrderId);
+                }
+            }
+            await _ledger.SaveAsync(_state, ct);
+            _candidates.TryRemove(position.Symbol, out _);
+            TradeLog.Info("EXTERNAL-TERMINAL-CLOSE", position.Symbol,
+                $"lifecycle={position.Id} qty={LogOptions.N(closedQuantity)} exit_order={exitOrderId} reason={reason} " +
+                "— повторный детект того же объёма заблокирован до подтверждения новой покупки биржевой историей");
+        }
+        finally { _initGate.Release(); }
+    }
+
+    /// <summary>
+    /// Blocker 8: после terminal close биржевой баланс может ещё показывать проданный объём.
+    /// Кандидат допускается только если история подтвердила новую постороннюю покупку ПОСЛЕ
+    /// закрытия. Проверка троттлится, чтобы не жечь бюджет весов каждые 20 с.
+    /// </summary>
+    private async Task<bool> AllowReadoptionAsync(string symbol, decimal externalQty, decimal step, CancellationToken ct)
+    {
+        ExternalTerminalCloseRecord? closed;
+        lock (_stateLock) { _state.TerminalCloses.TryGetValue(symbol, out closed); }
+        if (closed == null || closed.ClosedQuantity <= 0m) return true;
+
+        var now = DateTime.UtcNow;
+        var cooldown = TimeSpan.FromSeconds(Math.Max(5, _config.ExternalReadoptVerifyCooldownSeconds));
+        if (closed.LastVerifiedAtUtc is { } last && now - last < cooldown)
+        {
+            // Между проверками истории решаем по уже известным фактам — без нового запроса к бирже.
+            return ExternalReadoptionPolicy.Evaluate(externalQty, closed.ClosedQuantity, 0m, step)
+                != ExternalReadoptionPolicy.Verdict.BlockStaleBalance;
+        }
+
+        var confirmedQty = 0m;
+        try
+        {
+            var botOrders = BotOrderIdsFor(symbol);
+            var history = await _history.ReadAsync(symbol, closed.ClosedAtUtc.AddSeconds(-1), now,
+                _config.ExternalMyTradesWindowHours, _config.ExternalMyTradesMaxRequests, ct);
+            confirmedQty = history.Trades
+                .Where(t => t.IsBuyer && !botOrders.Contains(t.OrderId)
+                            && DateTimeOffset.FromUnixTimeMilliseconds(t.Time).UtcDateTime > closed.ClosedAtUtc)
+                .Sum(t => Dec(t.Quantity));
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "re-adoption history verification failed for {Symbol}", symbol);
+        }
+
+        var verdict = ExternalReadoptionPolicy.Evaluate(externalQty, closed.ClosedQuantity, confirmedQty, step);
+        lock (_stateLock) { closed.LastVerifiedAtUtc = now; }
+        await _ledger.SaveAsync(_state, ct);
+
+        switch (verdict)
+        {
+            case ExternalReadoptionPolicy.Verdict.BlockStaleBalance:
+                if (!IsAlertSuppressed("readopt:" + symbol))
+                    TradeLog.Warn("EXTERNAL-READOPT-BLOCKED", symbol,
+                        $"qty={LogOptions.N(externalQty)} closed_qty={LogOptions.N(closed.ClosedQuantity)} lifecycle={closed.LifecycleId} " +
+                        $"exit_order={closed.ExitOrderId} new_buy_qty={LogOptions.N(confirmedQty)} — stale balance после terminal close, повторный подхват запрещён");
+                return false;
+            case ExternalReadoptionPolicy.Verdict.AllowConfirmedNewBuy:
+                TradeLog.Info("EXTERNAL-READOPT-CONFIRMED", symbol,
+                    $"qty={LogOptions.N(externalQty)} new_buy_qty={LogOptions.N(confirmedQty)} after={closed.ClosedAtUtc:O} — биржевая история подтвердила новую покупку");
+                lock (_stateLock) { _state.TerminalCloses.Remove(symbol); }
+                await _ledger.SaveAsync(_state, ct);
+                return true;
+            case ExternalReadoptionPolicy.Verdict.AllowExcessQuantity:
+                TradeLog.Warn("EXTERNAL-READOPT-EXCESS", symbol,
+                    $"qty={LogOptions.N(externalQty)} closed_qty={LogOptions.N(closed.ClosedQuantity)} — остаток больше проданного, кандидат допускается как новая покупка");
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    private sealed record ExternalEntryReconstruction
+    {
+        public decimal EntryPrice { get; init; }
+        public string Basis { get; init; } = "mark-price-estimate";
+        public string Evidence { get; init; } = string.Empty;
+        public DateTime? FirstTradeUtc { get; init; }
+        public IReadOnlyList<ExternalEntryFill> Fills { get; init; } = Array.Empty<ExternalEntryFill>();
+        public decimal CoveredQuantity { get; init; }
+        public bool HistoryComplete { get; init; }
+        public decimal VwapPrice { get; init; }
     }
 
     /// <summary>Троттлинг алертов на ключ (символ+код). Побочный эффект — только при фактическом алерте.</summary>

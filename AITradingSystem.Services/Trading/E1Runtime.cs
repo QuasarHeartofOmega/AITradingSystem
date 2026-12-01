@@ -38,14 +38,30 @@ public sealed class E1Runtime
     private readonly System.Collections.Concurrent.ConcurrentQueue<PendingEvidence> _pendingEvidence = new();
     private const int MaxPendingEvidence = 512;
     private int _evidenceFailures;
+    private int _evidenceAbandoned;
 
-    private sealed record PendingEvidence(string Stage, string? Symbol, Func<CancellationToken, Task> Write);
+    private sealed record PendingEvidence(string Stage, string? Symbol, Func<CancellationToken, Task> Write, int Attempts = 0);
+
+    /// <summary>Blocker 8: столько попыток догона, после чего запись уходит в dead-letter с алертом.
+    /// Бесконечный повтор одной невалидной записи держал входы замороженными навсегда.</summary>
+    private const int MaxEvidenceAttempts = 8;
 
     /// <summary>Phase 1.5: сколько evidence-записей ждут повторной записи (0 = журнал догнал факты).</summary>
     public int EvidencePendingCount => _pendingEvidence.Count;
 
     /// <summary>Phase 1.5: накопленное число сбоев evidence-журнала за прогон.</summary>
     public int EvidenceFailureCount => Volatile.Read(ref _evidenceFailures);
+
+    /// <summary>Blocker 8: записи, снятые с догона после исчерпания попыток (нужен ручной разбор).</summary>
+    public int EvidenceAbandonedCount => Volatile.Read(ref _evidenceAbandoned);
+
+    /// <summary>Blocker 8: dead-letter отложенной evidence. Не теряется молча: пока она непуста,
+    /// входы заморожены, а восстановление идёт через биржевую историю в ReconcileAsync.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentQueue<PendingEvidence> _deadLetterEvidence = new();
+    private const int MaxDeadLetterEvidence = 128;
+
+    /// <summary>Сколько записей ждут ручного разбора (0 = вся evidence дописана или ещё в очереди догона).</summary>
+    public int EvidenceDeadLetterCount => _deadLetterEvidence.Count;
 
     /// <summary>
     /// Phase 1.5: применить биржевой факт к lifecycle важнее, чем записать evidence.
@@ -104,8 +120,22 @@ public sealed class E1Runtime
             }
             catch (Exception ex)
             {
-                EnqueuePending(item);
-                _logger.LogWarning(ex, "E1 evidence {Stage} still unresolved for {Symbol}", item.Stage, item.Symbol);
+                var next = item with { Attempts = item.Attempts + 1 };
+                if (next.Attempts >= MaxEvidenceAttempts)
+                {
+                    // Явный dead-letter вместо вечного цикла: оператор видит, какая evidence потеряна,
+                    // а очередь не блокирует догон остальных записей.
+                    TradeLog.Error("E1-EVIDENCE-ABANDONED", item.Symbol,
+                        $"stage={item.Stage} attempts={next.Attempts} pending={_pendingEvidence.Count} dead_letter={_deadLetterEvidence.Count + 1} " +
+                        $"— запись не принята журналом после {MaxEvidenceAttempts} попыток; входы остаются замороженными, требуется ручной разбор evidence", ex);
+                    Interlocked.Increment(ref _evidenceAbandoned);
+                    _deadLetterEvidence.Enqueue(next);
+                    while (_deadLetterEvidence.Count > MaxDeadLetterEvidence && _deadLetterEvidence.TryDequeue(out _)) { }
+                    continue;
+                }
+                EnqueuePending(next);
+                _logger.LogWarning(ex, "E1 evidence {Stage} still unresolved for {Symbol} (attempt {Attempt})",
+                    item.Stage, item.Symbol, next.Attempts);
             }
         }
     }
@@ -118,15 +148,132 @@ public sealed class E1Runtime
     private void EnsureLifecycleIdentity(Position p)
     {
         var wasMissing = string.IsNullOrWhiteSpace(p.E1EntryIntentId);
-        if (wasMissing)
-            p.E1EntryIntentId = !string.IsNullOrWhiteSpace(p.OpeningOrderId)
-                ? p.OpeningOrderId
-                : "external:" + p.Id;
-        if (string.IsNullOrWhiteSpace(p.E1DecisionId))
-            p.E1DecisionId = "external:" + p.E1EntryIntentId;
+        var legacyDecision = p.E1DecisionId;
+        // Blocker 8: один префикс на сущность. Прежняя склейка давала external:external:<lifecycle>,
+        // которой не существовало среди decisions → unknown/mismatched decision на каждом reconcile.
+        ExternalIdentity.Normalize(p);
         if (wasMissing)
             TradeLog.Warn("E1-EXTERNAL-IDENTITY", p.Symbol,
                 $"lifecycle={p.Id} entry_intent={p.E1EntryIntentId} decision={p.E1DecisionId} — позиция без E1-идентичности помечена external, reconcile продолжается");
+        else if (!string.Equals(legacyDecision, p.E1DecisionId, StringComparison.Ordinal))
+            TradeLog.Warn("E1-IDENTITY-NORMALIZED", p.Symbol,
+                $"lifecycle={p.Id} decision={legacyDecision} -> {p.E1DecisionId} — legacy double prefix сведён к каноническому");
+    }
+
+    /// <summary>
+    /// Blocker 8: external/manual lifecycle обязан иметь собственную decision-запись, иначе
+    /// outcome ссылается на несуществующий decision и каждый проход создаёт recovery-связку.
+    /// Запись идемпотентна по DecisionId: decisions immutable, повтор не перезаписывает строку.
+    /// </summary>
+    private async Task EnsureExternalDecisionAsync(Position p, CancellationToken ct)
+    {
+        if (!ExternalIdentity.IsExternal(p.E1DecisionId)) return;
+        var decisions = await _ledger.LoadDecisionsAsync(ct);
+        if (decisions.Any(d => string.Equals(d.DecisionId, p.E1DecisionId, StringComparison.Ordinal)
+                               && string.Equals(d.Symbol, p.Symbol, StringComparison.Ordinal)))
+            return;
+
+        var record = NewDecision(p.Symbol) with
+        {
+            DecisionId = p.E1DecisionId,
+            GateStage = "external-adoption",
+            ReasonCode = "external_manual_position",
+            Outcome = DecisionOutcome.Allow,
+            ReasonText = "External/manual spot balance adopted under operator policy; entry evidence comes from exchange history, not from an engine gate.",
+            AiDisposition = AiDisposition.NotInvoked,
+            LlmRole = string.Empty,
+            BucketKey = "external",
+            BucketLevel = "decision",
+            EstimatorVersion = "external-adoption-1"
+        };
+        record.Features["external_quantity"] = p.ExternalQuantity;
+        record.Features["entry_price"] = p.EntryPrice;
+        record.EventFlags["entry_basis"] = p.EntryBasis;
+        record.EventFlags["lifecycle_id"] = p.Id;
+        await RecordDecisionAsync(record, ct);
+        TradeLog.Info("E1-EXTERNAL-DECISION", p.Symbol,
+            $"lifecycle={p.Id} decision={p.E1DecisionId} basis={p.EntryBasis} — каноническая decision-запись external lifecycle");
+    }
+
+    /// <summary>
+    /// Blocker 8: вход external-доли — это реальные биржевые покупки оператора. Пишем их как
+    /// exchange-trade evidence (идемпотентно по FillId), иначе у lifecycle нет entry-филлов и
+    /// любой exit выглядит как oversell: «Outcome quantity/risk/fee is invalid» после MARKET close.
+    /// myTrades не отдаёт clientOrderId — используется стабильный external:{orderId}.
+    /// </summary>
+    public Task RecordExternalEntryAsync(Position position, IReadOnlyList<ExternalEntryFill> fills, CancellationToken ct = default)
+    {
+        if (fills.Count == 0) return Task.CompletedTask;
+        EnsureLifecycleIdentity(position);
+        return TryEvidenceAsync("external-entry", position.Symbol,
+            token => RecordExternalEntryCoreAsync(position, fills, token), ct);
+    }
+
+    private async Task RecordExternalEntryCoreAsync(Position position, IReadOnlyList<ExternalEntryFill> fills, CancellationToken ct)
+    {
+        await EnsureExternalDecisionAsync(position, ct);
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var recorded = new HashSet<string>(
+                (await _ledger.LoadFillsAsync(ct)).Select(f => f.FillId), StringComparer.Ordinal);
+            var quote = QuoteOf(position.Symbol);
+            SymbolNaming.TrySplit(position.Symbol, _config.Trading.QuoteAssets, out var baseAsset, out _);
+            decimal cumulative = 0m;
+            foreach (var t in fills.OrderBy(f => f.TimeUtc).ThenBy(f => f.TradeId))
+            {
+                if (t.Quantity <= 0m || t.Price <= 0m || t.TradeId <= 0) continue;
+                cumulative += t.Quantity;
+                var fillId = $"exchange:{t.OrderId}:{t.TradeId}";
+                if (!recorded.Add(fillId)) continue;
+
+                var valuation = FeeValuation.Unvalued;
+                decimal? feeQuote = null;
+                decimal? rate = null;
+                DateTime? rateTime = null;
+                if (t.Fee == 0m)
+                {
+                    valuation = FeeValuation.NotApplicable;
+                    feeQuote = 0m;
+                }
+                else if (string.Equals(t.FeeAsset, quote, StringComparison.OrdinalIgnoreCase))
+                {
+                    valuation = FeeValuation.ReportedQuote;
+                    feeQuote = t.Fee;
+                }
+                else if (!string.IsNullOrWhiteSpace(baseAsset)
+                         && string.Equals(t.FeeAsset, baseAsset, StringComparison.OrdinalIgnoreCase))
+                {
+                    // Комиссия в базовом активе оценивается по цене того же филла — это и есть conversion evidence.
+                    valuation = FeeValuation.ConvertedQuote;
+                    rate = t.Price;
+                    feeQuote = t.Fee * t.Price;
+                    rateTime = t.TimeUtc;
+                }
+
+                await _ledger.RecordFillAsync(new FillLedgerRecord
+                {
+                    RunId = RunId, ConfigHash = _configHash, BuildHash = "unknown",
+                    Environment = Environment, AccountFingerprint = AccountFingerprint,
+                    QuoteAsset = quote, Source = Source, Symbol = position.Symbol,
+                    FillId = fillId,
+                    DecisionId = position.E1DecisionId, EntryIntentId = position.E1EntryIntentId,
+                    PositionId = position.Id,
+                    ClientOrderId = $"external:{t.OrderId}",
+                    ExchangeOrderId = t.OrderId.ToString(CultureInfo.InvariantCulture),
+                    ExchangeTradeId = t.TradeId.ToString(CultureInfo.InvariantCulture),
+                    Role = FillRole.Entry, Evidence = FillEvidence.ExchangeTrade, Side = OrderSide.Buy,
+                    OrderType = "EXTERNAL", IsPostOnly = false,
+                    RequestedQuantity = t.Quantity, RoundedQuantity = t.Quantity,
+                    Quantity = t.Quantity, CumulativeFilledQuantity = cumulative, AverageFillPrice = t.Price,
+                    Fee = t.Fee, FeeAsset = t.FeeAsset, FeeQuote = feeQuote,
+                    FeeConversionRate = rate, FeeConversionTimeUtc = rateTime, FeeValuation = valuation,
+                    ExchangeTimeUtc = DateTime.SpecifyKind(t.TimeUtc, DateTimeKind.Utc)
+                }, ct);
+            }
+        }
+        finally { _gate.Release(); }
+        await UpsertPositionOutcomeAsync(position, "external-entry-evidence", ct);
     }
 
     /// <summary>
@@ -160,6 +307,9 @@ public sealed class E1Runtime
             _logger.LogWarning(ex, "E1 identity lookup failed for {Symbol}", position.Symbol);
         }
         EnsureLifecycleIdentity(position);
+        // Blocker 8: recovery не должен оставлять outcome без decision-записи.
+        await TryEvidenceAsync("external-decision", position.Symbol,
+            token => EnsureExternalDecisionAsync(position, token), ct);
     }
 
     public string RunId { get; } = Guid.NewGuid().ToString("N");
@@ -292,11 +442,24 @@ public sealed class E1Runtime
 
     private async Task AttachPositionCoreAsync(Position position, CancellationToken ct)
     {
-        var risk = position.InitialStopLoss > 0 && position.EntryPrice > 0
-            ? Math.Abs(position.EntryPrice - position.InitialStopLoss) * position.Quantity
-            : 0m;
+        // Blocker 8: |entry − stop| скрывал стоп ВЫШЕ входа (external estimate + trailing).
+        // Риск считается только когда стоп на убыточной стороне входа; иначе он невалиден
+        // и net R не публикуется, а не выглядит огромным плечом.
+        var risk = InitialRiskQuote(position.Side, position.EntryPrice, position.InitialStopLoss, position.Quantity);
+        if (risk <= 0m && position.InitialStopLoss > 0m && position.EntryPrice > 0m)
+            TradeLog.Warn("E1-RISK-INVALID", position.Symbol,
+                $"lifecycle={position.Id} entry={LogOptions.N(position.EntryPrice)} stop={LogOptions.N(position.InitialStopLoss)} basis={position.EntryBasis} " +
+                "— стоп не на убыточной стороне входа, initial risk не подтверждён");
         position.E1InitialRiskQuote = risk;
         await UpsertPositionOutcomeAsync(position, "position-open", ct);
+    }
+
+    /// <summary>Blocker 8: initial risk валиден только при стопе на убыточной стороне входа.</summary>
+    private static decimal InitialRiskQuote(OrderSide side, decimal entry, decimal stop, decimal quantity)
+    {
+        if (entry <= 0m || stop <= 0m || quantity <= 0m) return 0m;
+        var riskPerUnit = side == OrderSide.Buy ? entry - stop : stop - entry;
+        return riskPerUnit > 0m ? riskPerUnit * quantity : 0m;
     }
 
     public Task RecordProtectionAsync(Position position, string resolution, bool confirmed, CancellationToken ct = default)
@@ -567,8 +730,14 @@ public sealed class E1Runtime
         foreach (var p in positions)
         {
             if (string.IsNullOrWhiteSpace(p.E1EntryIntentId)) continue;
+            // Blocker 8: снимок под lock позиции. Прямой foreach по живому списку давал
+            // «Collection was modified» в ReconcileAsync, когда trailing менял связку.
+            var protection = p.SnapshotProtection();
+            var protectionLists = protection.History
+                .Concat(protection.Current != null ? new[] { protection.Current } : Array.Empty<ProtectiveOrderList>())
+                .ToArray();
             if (Source != LedgerSource.Paper)
-            foreach (var prot in p.E1ProtectionHistory.Concat(p.Protection != null ? new[] { p.Protection } : Array.Empty<ProtectiveOrderList>()))
+            foreach (var prot in protectionLists)
             {
                 foreach (var orderId in new[] { prot.StopOrderId, prot.TakeProfitOrderId }.Where(x => x > 0))
                 {
@@ -640,7 +809,9 @@ public sealed class E1Runtime
 
     private async Task UpsertPositionOutcomeAsync(Position p, string reason, CancellationToken ct)
     {
+        await EnsureExternalDecisionAsync(p, ct);
         var fills = await _ledger.LoadFillsAsync(ct);
+        var protectionSnapshot = p.SnapshotProtection();
         var linked = SelectFills(fills, p.E1EntryIntentId, p.Id);
         var entry = linked.Where(f => f.Role == FillRole.Entry).ToList();
         var exit = linked.Where(f => f.Role != FillRole.Entry).ToList();
@@ -650,16 +821,27 @@ public sealed class E1Runtime
         var avgExit = WeightedPrice(exit);
         var feesKnown = linked.All(f => f.FeeValuation != FeeValuation.Unvalued);
         var fees = feesKnown ? linked.Sum(f => f.FeeQuote ?? 0m) : (decimal?)null;
-        var gross = avgEntry.HasValue && avgExit.HasValue && exitQty > 0
+        // Blocker 8: вход без биржевой evidence (external estimate / оборванный журнал) не даёт
+        // права объявлять lifecycle закрытым: exit больше подтверждённого entry — это дефект
+        // evidence, а не oversell. Запись остаётся Unresolved c явной причиной.
+        // Пока ничего не вышло, отсутствие entry-филлов — это нормальное открытое состояние,
+        // а не дефект evidence. Флаг ставится только когда наблюдаемый выход не обеспечен входом.
+        var exitObserved = exitQty > 0m || p.DustExchangeQuantity > 0m;
+        var entryIncomplete = exitObserved && (entryQty <= 0m || exitQty + p.DustExchangeQuantity > entryQty);
+        var closed = !entryIncomplete && entryQty > 0 && exitQty + p.DustExchangeQuantity == entryQty;
+        var gross = !entryIncomplete && avgEntry.HasValue && avgExit.HasValue && exitQty > 0
             ? (p.Side == OrderSide.Buy ? avgExit.Value - avgEntry.Value : avgEntry.Value - avgExit.Value) * exitQty
             : (decimal?)null;
         var net = gross.HasValue && fees.HasValue ? gross.Value - fees.Value : (decimal?)null;
         var risk = p.E1InitialRiskQuote > 0 ? p.E1InitialRiskQuote
-            : avgEntry.HasValue && p.InitialStopLoss > 0 ? Math.Abs(avgEntry.Value - p.InitialStopLoss) * entryQty : 0m;
-        var closed = entryQty > 0 && exitQty + p.DustExchangeQuantity == entryQty;
-        var unresolved = closed
-            ? (feesKnown && p.E1ProtectionConfirmed && !string.IsNullOrWhiteSpace(p.E1ProtectionResolution) ? string.Empty : "missing-fee-protection-or-dust-evidence")
-            : "position-open-or-partial";
+            : avgEntry.HasValue ? InitialRiskQuote(p.Side, avgEntry.Value, p.InitialStopLoss, entryQty) : 0m;
+        var unresolved = OutcomeUnresolvedReason(closed, entryIncomplete, feesKnown, risk,
+            p.E1ProtectionConfirmed, p.E1ProtectionResolution);
+        TrackEntryEvidence(p.Id, entryIncomplete);
+        if (entryIncomplete && exitQty > 0m)
+            TradeLog.Warn("E1-OUTCOME-ENTRY-EVIDENCE", p.Symbol,
+                $"lifecycle={p.Id} entry_qty={LogOptions.N(entryQty)} exit_qty={LogOptions.N(exitQty)} dust={LogOptions.N(p.DustExchangeQuantity)} basis={p.EntryBasis} " +
+                "— вход не подтверждён биржевой историей; outcome остаётся unresolved, net R не публикуется");
 
         await RecordOutcomeAsync(new OutcomeLedgerRecord
         {
@@ -669,7 +851,8 @@ public sealed class E1Runtime
             LifecycleId = p.Id, EntryIntentId = p.E1EntryIntentId, PositionId = p.Id,
             DecisionId = p.E1DecisionId,
             Status = closed ? OutcomeStatus.Closed : OutcomeStatus.Unresolved,
-            Side = p.Side, EntryBasis = p.ConfidenceSource,
+            Side = p.Side, EntryBasis = string.IsNullOrWhiteSpace(p.EntryBasis) ? p.ConfidenceSource : p.EntryBasis,
+            EntryEvidenceIncomplete = entryIncomplete,
             RequestedQuantity = entryQty, RoundedQuantity = entryQty,
             EntryQuantity = entryQty, ExitQuantity = exitQty, DustQuantity = p.DustExchangeQuantity,
             AverageEntryPrice = avgEntry, AverageExitPrice = avgExit,
@@ -679,8 +862,8 @@ public sealed class E1Runtime
             ExitReason = reason, ExitTimeUtc = exit.Count > 0 ? exit.Max(f => f.ExchangeTimeUtc) : null,
             HoldingSeconds = exit.Count > 0 && entry.Count > 0
                 ? (decimal)(exit.Max(f => f.ExchangeTimeUtc) - entry.Min(f => f.ExchangeTimeUtc)).TotalSeconds : null,
-            ProtectionIdentity = p.Protection != null ? ProtectionIdentity(p.Protection)
-                : p.E1ProtectionHistory.Count > 0 ? ProtectionIdentity(p.E1ProtectionHistory[^1]) : null,
+            ProtectionIdentity = protectionSnapshot.Current != null ? ProtectionIdentity(protectionSnapshot.Current)
+                : protectionSnapshot.History.Length > 0 ? ProtectionIdentity(protectionSnapshot.History[^1]) : null,
             ProtectionResolution = p.E1ProtectionResolution,
             ProtectionConfirmed = p.E1ProtectionConfirmed,
             UnresolvedReason = unresolved,
@@ -703,14 +886,30 @@ public sealed class E1Runtime
         if (entryQty <= 0)
         {
             var intent = (await _journal.LoadAsync(ct)).FirstOrDefault(i => i.EntryIntentId == current.EntryIntentId);
-            if (intent?.Status == ExecutionIntentStatus.Failed)
+            // NO_FILL — не сделка: если выход уже наблюдался (в т.ч. записан как entry-evidence gap),
+            // переписывать запись в NoFill нельзя, это стёрло бы биржевой факт.
+            if (intent?.Status == ExecutionIntentStatus.Failed
+                && exitQty <= 0m && current.ExitQuantity == 0m && !current.EntryEvidenceIncomplete)
             {
+                TrackEntryEvidence(lifecycleId, false);
                 await RecordOutcomeAsync(current with
                 {
                     Status = OutcomeStatus.NoFill, UnresolvedReason = string.Empty,
                     ExitReason = reason.Length > 0 ? reason : "no-fill", DustQuantity = 0
                 }, ct);
+                return;
             }
+            // Blocker 8: external/manual lifecycle без entry-evidence. Прежде здесь был молчаливый
+            // return: терминальный MARKET exit не доходил до журнала вовсе. Теперь наблюдаемый
+            // exit фиксируется как Unresolved-запись с явной причиной — без выдуманного входа.
+            if (exitQty > 0m)
+                await RecordEntryEvidenceGapAsync(current, entry, exit, exitQty, dust, reason, ct);
+            return;
+        }
+        if (exitQty + dust > entryQty)
+        {
+            // Подтверждённый вход меньше наблюдаемого выхода: часть входа не восстановлена.
+            await RecordEntryEvidenceGapAsync(current, entry, exit, exitQty, dust, reason, ct);
             return;
         }
         if (exitQty + dust < entryQty) return; // still open / dust unresolved; do not finalize a partial as closed.
@@ -724,8 +923,9 @@ public sealed class E1Runtime
             : (decimal?)null;
         var net = gross.HasValue && fees.HasValue ? gross.Value - fees.Value : (decimal?)null;
         var risk = current.InitialRiskQuote ?? 0m;
-        var unresolved = feesKnown && current.ProtectionConfirmed && !string.IsNullOrWhiteSpace(current.ProtectionResolution)
-            ? string.Empty : "missing-fee-protection-or-dust-evidence";
+        var unresolved = OutcomeUnresolvedReason(true, false, feesKnown, risk,
+            current.ProtectionConfirmed, current.ProtectionResolution);
+        TrackEntryEvidence(lifecycleId, false);
         await RecordOutcomeAsync(current with
         {
             Status = OutcomeStatus.Closed,
@@ -737,6 +937,39 @@ public sealed class E1Runtime
             HoldingSeconds = exit.Count > 0 && entry.Count > 0
                 ? (decimal)(exit.Max(f => f.ExchangeTimeUtc) - entry.Min(f => f.ExchangeTimeUtc)).TotalSeconds : null,
             UnresolvedReason = unresolved,
+            EntryFillIds = entry.Select(f => f.FillId).ToList(),
+            ExitFillIds = exit.Select(f => f.FillId).ToList()
+        }, ct);
+    }
+
+    /// <summary>
+    /// Blocker 8: терминальный выход состоялся, но вход не подтверждён биржевой историей.
+    /// Пишем наблюдаемые факты (exit qty/price/комиссии) как Unresolved с EntryEvidenceIncomplete.
+    /// Это не net outcome и не статистика: human PnL по estimated entry не принимается.
+    /// </summary>
+    private async Task RecordEntryEvidenceGapAsync(OutcomeLedgerRecord current,
+        List<FillLedgerRecord> entry, List<FillLedgerRecord> exit, decimal exitQty, decimal dust,
+        string reason, CancellationToken ct)
+    {
+        var entryQty = entry.Sum(f => f.Quantity);
+        var exitFeesKnown = exit.All(f => f.FeeValuation != FeeValuation.Unvalued);
+        TrackEntryEvidence(current.LifecycleId, true);
+        TradeLog.Warn("E1-OUTCOME-ENTRY-EVIDENCE", current.Symbol,
+            $"lifecycle={current.LifecycleId} entry_qty={LogOptions.N(entryQty)} exit_qty={LogOptions.N(exitQty)} dust={LogOptions.N(dust)} " +
+            $"reason={reason} — терминальный выход записан как unresolved: вход не подтверждён биржевой историей");
+        await RecordOutcomeAsync(current with
+        {
+            Status = OutcomeStatus.Unresolved,
+            EntryEvidenceIncomplete = true,
+            EntryQuantity = entryQty, ExitQuantity = exitQty, DustQuantity = dust,
+            AverageEntryPrice = WeightedPrice(entry), AverageExitPrice = WeightedPrice(exit),
+            // Gross/net/R не публикуются: они были бы основаны на оценочном входе.
+            RealizedGrossQuote = null, RealizedNetQuote = null, RealizedNetR = null,
+            RealizedFeesQuote = exitFeesKnown ? exit.Sum(f => f.FeeQuote ?? 0m) : (decimal?)null,
+            InitialRiskQuote = null,
+            ExitReason = reason, ExitTimeUtc = exit.Count > 0 ? exit.Max(f => f.ExchangeTimeUtc) : DateTime.UtcNow,
+            HoldingSeconds = null,
+            UnresolvedReason = "entry-evidence-incomplete",
             EntryFillIds = entry.Select(f => f.FillId).ToList(),
             ExitFillIds = exit.Select(f => f.FillId).ToList()
         }, ct);
@@ -791,6 +1024,18 @@ public sealed class E1Runtime
                 $"lifecycle='{record.LifecycleId}' entry_intent='{record.EntryIntentId}' — outcome без идентичности не записан");
             return;
         }
+        // Blocker 8: каноническая external decision должна существовать до проверки связи,
+        // иначе каждый проход плодит recovery-связку и новый конфликт после close.
+        if (ExternalIdentity.IsExternal(record.DecisionId))
+        {
+            var decisions = await _ledger.LoadDecisionsAsync(ct);
+            if (!decisions.Any(d => string.Equals(d.DecisionId, record.DecisionId, StringComparison.Ordinal)
+                                    && string.Equals(d.Symbol, record.Symbol, StringComparison.Ordinal)))
+            {
+                var position = _positions.GetPositionById(record.LifecycleId);
+                if (position != null) await EnsureExternalDecisionAsync(position, ct);
+            }
+        }
         record = await EnsureOutcomeDecisionLinkAsync(record, ct);
         await _gate.WaitAsync(ct);
         try
@@ -808,6 +1053,38 @@ public sealed class E1Runtime
             await _ledger.RecordOutcomeAsync(record, ct);
         }
         finally { _gate.Release(); }
+    }
+
+    /// <summary>
+    /// Blocker 8: явная причина незакрытого outcome. Уточнимый дефект evidence (estimated entry,
+    /// невалидный initial risk, неопознанная комиссия) больше не роняет reconcile исключением —
+    /// он виден как причина и удерживает запись в Unresolved/непригодной для статистики.
+    /// </summary>
+    private static string OutcomeUnresolvedReason(bool closed, bool entryIncomplete, bool feesKnown,
+        decimal risk, bool protectionConfirmed, string protectionResolution)
+    {
+        var reasons = new List<string>();
+        if (entryIncomplete) reasons.Add("entry-evidence-incomplete");
+        if (!closed && !entryIncomplete) reasons.Add("position-open-or-partial");
+        if (!feesKnown) reasons.Add("fee-evidence-missing");
+        if (risk <= 0m) reasons.Add("initial-risk-invalid");
+        if (!protectionConfirmed || string.IsNullOrWhiteSpace(protectionResolution))
+            reasons.Add("protection-evidence-missing");
+        return string.Join(";", reasons);
+    }
+
+    /// <summary>Blocker 8: lifecycle, у которых вход не подтверждён биржевой evidence.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _entryEvidenceGaps =
+        new(StringComparer.Ordinal);
+
+    /// <summary>Сколько lifecycle ждут подтверждения входа (0 = журнал подтверждает все входы).</summary>
+    public int EntryEvidenceGapCount => _entryEvidenceGaps.Count;
+
+    private void TrackEntryEvidence(string lifecycleId, bool incomplete)
+    {
+        if (string.IsNullOrWhiteSpace(lifecycleId)) return;
+        if (incomplete) _entryEvidenceGaps[lifecycleId] = 0;
+        else _entryEvidenceGaps.TryRemove(lifecycleId, out _);
     }
 
     private static List<FillLedgerRecord> SelectFills(IReadOnlyList<FillLedgerRecord> fills, string? entryIntentId, string? positionId)

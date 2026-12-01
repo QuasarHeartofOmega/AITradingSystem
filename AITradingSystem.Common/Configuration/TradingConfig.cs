@@ -118,6 +118,17 @@ public sealed class TradingConfig
     /// <summary>Phase 1.7: окно реконструкции цены входа external-остатка по myTrades, часы.</summary>
     public int ExternalAdoptionLookbackHours { get; set; } = 72;
 
+    /// <summary>Blocker 8: ширина одного окна myTrades при реконструкции external entry, часы.
+    /// Binance отклоняет окно &gt;24 ч (-1127); дефолт 23 ч оставляет запас на границу/дрейф часов.</summary>
+    public int ExternalMyTradesWindowHours { get; set; } = 23;
+
+    /// <summary>Blocker 8: бюджет запросов myTrades на одну реконструкцию (окна + дробление насыщенных окон).</summary>
+    public int ExternalMyTradesMaxRequests { get; set; } = 48;
+
+    /// <summary>Blocker 8: минимальная пауза между проверками биржевой истории на новую покупку
+    /// после терминального закрытия external-позиции (защита от повторного подхвата stale balance).</summary>
+    public int ExternalReadoptVerifyCooldownSeconds { get; set; } = 60;
+
     /// <summary>Phase 1.7: отказ биржевой защиты у external-позиции. Дефолт — алерт без автоматической продажи чужого актива.</summary>
     public ExternalProtectionFailurePolicy ExternalProtectionFailurePolicy { get; set; } = ExternalProtectionFailurePolicy.AlertNotSell;
 
@@ -542,6 +553,12 @@ public sealed class TradingConfig
             throw new InvalidOperationException($"AdoptExternalPositions имеет недопустимое значение: {AdoptExternalPositions}");
         if (ExternalAdoptionLookbackHours < 1 || ExternalAdoptionLookbackHours > 24 * 30)
             throw new InvalidOperationException("ExternalAdoptionLookbackHours должен быть в диапазоне [1; 720].");
+        if (ExternalMyTradesWindowHours < 1 || ExternalMyTradesWindowHours > 24)
+            throw new InvalidOperationException("ExternalMyTradesWindowHours должен быть в диапазоне [1; 24] (лимит Binance myTrades).");
+        if (ExternalMyTradesMaxRequests < 1 || ExternalMyTradesMaxRequests > 500)
+            throw new InvalidOperationException("ExternalMyTradesMaxRequests должен быть в диапазоне [1; 500].");
+        if (ExternalReadoptVerifyCooldownSeconds < 5 || ExternalReadoptVerifyCooldownSeconds > 3600)
+            throw new InvalidOperationException("ExternalReadoptVerifyCooldownSeconds должен быть в диапазоне [5; 3600].");
         if (!Enum.IsDefined(typeof(ExternalProtectionFailurePolicy), ExternalProtectionFailurePolicy))
             throw new InvalidOperationException($"ExternalProtectionFailurePolicy имеет недопустимое значение: {ExternalProtectionFailurePolicy}");
         if (MinNotionalBufferPercent < 0m || MinNotionalBufferPercent > 10m)

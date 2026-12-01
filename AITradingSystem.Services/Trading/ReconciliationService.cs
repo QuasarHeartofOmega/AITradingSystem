@@ -369,6 +369,20 @@ public sealed class ReconciliationService : IAsyncDisposable
                     TradeLog.Warn("E1-EVIDENCE-PENDING", null,
                         $"pending={_e1.EvidencePendingCount} failures={_e1.EvidenceFailureCount} — входы заблокированы до догона evidence");
                 }
+                // Blocker 8: потерянная evidence и неподтверждённый вход — тоже неизвестное состояние.
+                // Защита и закрытие продолжают работать, но новые входы запрещены до разбора.
+                if (_e1.EvidenceDeadLetterCount > 0 && _config.EvidenceFailureFreezesEntries)
+                {
+                    Interlocked.Increment(ref _unresolvedStateIssues);
+                    TradeLog.Error("E1-EVIDENCE-ABANDONED", null,
+                        $"dead_letter={_e1.EvidenceDeadLetterCount} abandoned={_e1.EvidenceAbandonedCount} — часть evidence не принята журналом; входы заблокированы, нужен ручной разбор");
+                }
+                if (_e1.EntryEvidenceGapCount > 0 && _config.EvidenceFailureFreezesEntries)
+                {
+                    Interlocked.Increment(ref _unresolvedStateIssues);
+                    TradeLog.Warn("E1-OUTCOME-ESTIMATE", null,
+                        $"lifecycles={_e1.EntryEvidenceGapCount} — вход не подтверждён биржевой историей: net R не публикуется, входы заблокированы");
+                }
             }
 
             // P0.4: успех фиксируется только если не осталось неразрешённых состояний.

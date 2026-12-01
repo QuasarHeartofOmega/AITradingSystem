@@ -98,6 +98,22 @@ public sealed class Position : INotifyPropertyChanged
     public List<ProtectiveOrderList> E1ProtectionHistory { get; set; } = new();
 
     /// <summary>
+    /// Blocker 8: защита меняется из посимвольного торгового контура, а E1 reconcile читает
+    /// историю связок из другого потока. Прямой foreach по живому List давал
+    /// «Collection was modified» и ронял весь ReconcileAsync. Читатели берут снимок под этим lock.
+    /// </summary>
+    private readonly object _protectionLock = new();
+
+    /// <summary>Потокобезопасный снимок текущей связки и истории замен (для E1/reconcile).</summary>
+    public (ProtectiveOrderList? Current, ProtectiveOrderList[] History) SnapshotProtection()
+    {
+        lock (_protectionLock)
+        {
+            return (Protection, E1ProtectionHistory.ToArray());
+        }
+    }
+
+    /// <summary>
     /// Комиссия входа (уже списана из баланса в момент открытия).
     /// Нужна, чтобы в истории сделок показать полную комиссию round-trip.
     /// </summary>
@@ -261,11 +277,14 @@ public sealed class Position : INotifyPropertyChanged
     /// <summary>Зафиксировать поставленную/заменённую защитную связку.</summary>
     public void SetProtection(ProtectiveOrderList? protection)
     {
-        if (Protection != null && !ReferenceEquals(Protection, protection)
-            && !E1ProtectionHistory.Any(x => x.ListClientOrderId == Protection.ListClientOrderId
-                && x.OrderListId == Protection.OrderListId))
-            E1ProtectionHistory.Add(Protection);
-        Protection = protection;
+        lock (_protectionLock)
+        {
+            if (Protection != null && !ReferenceEquals(Protection, protection)
+                && !E1ProtectionHistory.Any(x => x.ListClientOrderId == Protection.ListClientOrderId
+                    && x.OrderListId == Protection.OrderListId))
+                E1ProtectionHistory.Add(Protection);
+            Protection = protection;
+        }
         // Phase 1.5: бюджет принудительных закрытий относится к одному «эпизоду без защиты».
         // Защита восстановлена — счётчик попыток и cooldown обнуляются.
         if (protection is { IsLive: true })

@@ -186,9 +186,19 @@ public sealed class JsonE1Ledger : IE1Ledger
             return;
         }
         if (r.EntryQuantity < 0 || r.ExitQuantity < 0 || r.DustQuantity < 0
-            || r.ExitQuantity + r.DustQuantity > r.EntryQuantity
             || r.InitialRiskQuote < 0 || r.RealizedFeesQuote < 0)
             throw new LedgerConflictException("Outcome quantity/risk/fee is invalid");
+        // Blocker 8: у незакрытой записи с неподтверждённым входом (external estimate, оборванная
+        // evidence) observed exit может превышать подтверждённый entry. Это дефект evidence,
+        // а не арифметическая ложь: запись остаётся Unresolved и не считается статистикой.
+        // Финальная (Closed) запись по-прежнему обязана сойтись точно.
+        if (r.ExitQuantity + r.DustQuantity > r.EntryQuantity
+            && !(r.Status == OutcomeStatus.Unresolved && r.EntryEvidenceIncomplete))
+            throw new LedgerConflictException("Outcome quantity/risk/fee is invalid");
+        if (r.EntryEvidenceIncomplete && r.Status == OutcomeStatus.Closed)
+            throw new LedgerConflictException("Closed outcome requires complete entry evidence");
+        if (r.EntryEvidenceIncomplete && string.IsNullOrWhiteSpace(r.UnresolvedReason))
+            throw new LedgerConflictException("Incomplete entry evidence requires an explicit unresolved reason");
         if (r.ExitTimeUtc is { Kind: not DateTimeKind.Utc } || r.HoldingSeconds < 0 || r.UnprotectedSeconds < 0)
             throw new LedgerConflictException("Outcome time/duration is invalid");
         if (r.Status == OutcomeStatus.Closed)

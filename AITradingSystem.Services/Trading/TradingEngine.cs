@@ -103,6 +103,19 @@ public sealed class TradingEngine : IAsyncDisposable
         !string.IsNullOrWhiteSpace(positionId) && _terminalCloseLifecycles.ContainsKey(positionId);
 
     /// <summary>
+    /// Blocker 8: терминальный факт закрытия + durable-память для external-доли.
+    /// In-memory реестр переживает только текущий прогон; external_positions.json запрещает
+    /// повторный подхват того же объёма из stale balance и после рестарта.
+    /// </summary>
+    private async Task MarkLifecycleClosedAsync(Position position, decimal closedQuantity, long exitOrderId,
+        string reason, CancellationToken ct)
+    {
+        MarkLifecycleClosed(position.Id);
+        if (!position.HasExternalOwnership) return;
+        await _externalPositions.NoteTerminalCloseAsync(position, closedQuantity, exitOrderId, reason, ct);
+    }
+
+    /// <summary>
     /// Phase 1.5: принудительное закрытие (нет биржевой защиты / trailing-fail) не должно
     /// повторяться бесконечным циклом по уже проданному объёму. Ограничиваем частоту и число
     /// попыток; после исчерпания — алерт оператору и freeze входов, позиция остаётся под наблюдением.
@@ -1884,7 +1897,7 @@ public sealed class TradingEngine : IAsyncDisposable
         {
             TradeLog.Error("CLOSE-NO-ALLOWANCE", position.Symbol,
                 $"lifecycle={position.Id} reason={reason} — lifetime-объём исчерпан, локальная позиция снимается без нового ордера");
-            MarkLifecycleClosed(position.Id);
+            await MarkLifecycleClosedAsync(position, position.Quantity, 0, reason + "-oversell-guard", ct);
             await _positionManager.RemovePositionAsync(position.Id, ct);
             await _e1.RefreshOutcomeAsync(position.Id, reason + "-oversell-guard", position.DustExchangeQuantity, ct);
             _reconciliation.FlagUnresolvedState($"close-no-allowance:{position.Symbol}");
@@ -1954,7 +1967,7 @@ public sealed class TradingEngine : IAsyncDisposable
         {
             // Phase 1.5: сначала фиксируем терминальный факт lifecycle, затем пишем evidence.
             // Сбой E1 больше не откатывает закрытие и не порождает повторную продажу.
-            MarkLifecycleClosed(position.Id);
+            await MarkLifecycleClosedAsync(position, closedQuantity, order.BinanceOrderId, reason, ct);
             await _positionManager.RemovePositionAsync(position.Id, ct);
             await _e1.RefreshOutcomeAsync(position.Id, reason, position.DustExchangeQuantity, ct);
 
@@ -2198,7 +2211,7 @@ public sealed class TradingEngine : IAsyncDisposable
             fullyClosed = remaining <= 0m;
             if (fullyClosed)
             {
-                MarkLifecycleClosed(live.Id);
+                await MarkLifecycleClosedAsync(live, closedQuantity, report.OrderId, reason, ct);
                 await _positionManager.RemovePositionAsync(live.Id, ct);
                 await _e1.RefreshOutcomeAsync(live.Id, reason, live.DustExchangeQuantity, ct);
                 lock (_reviewLock) _lastPositionReview.Remove(live.Symbol);
@@ -2329,6 +2342,7 @@ public sealed class TradingEngine : IAsyncDisposable
                 if (IsLifecycleClosed(existing.Id)) return false;
                 await MergeExternalIntoPositionAsync(existing, candidate.ExternalQuantity, entry, basis,
                     candidate.EntryEvidence, candidate.ExchangeTotalQuantity, ct);
+                await RecordExternalEntryEvidenceAsync(existing, candidate, ct);
                 return true;
             }
 
@@ -2357,10 +2371,29 @@ public sealed class TradingEngine : IAsyncDisposable
             await AdoptOrphanPositionLockedAsync(orphan, ct);
             var adopted = _positionManager.GetPositionById(orphan.Id) != null;
             if (adopted)
+                await RecordExternalEntryEvidenceAsync(orphan, candidate, ct);
+            if (adopted)
                 TradeLog.Warn("EXTERNAL-ADOPTED", orphan.Symbol,
                     $"lifecycle={orphan.Id} source={orphan.Source} qty={LogOptions.N(orphan.Quantity)} entry={LogOptions.N(entry)} basis={basis} mode={_config.Trading.AdoptExternalPositions}");
             return adopted || IsLifecycleClosed(orphan.Id);
         }
+    }
+
+    /// <summary>
+    /// Blocker 8: entry-evidence подхваченного объёма. Без реальных биржевых покупок у external
+    /// lifecycle нет entry-филлов, и терминальный exit выглядит как oversell
+    /// («Outcome quantity/risk/fee is invalid»). Пишем только те филлы, что покрывают объём.
+    /// </summary>
+    private async Task RecordExternalEntryEvidenceAsync(Position position, ExternalPositionCandidate candidate, CancellationToken ct)
+    {
+        var quantity = candidate.ExternalQuantity;
+        var (fills, covered, complete) = ExternalEntryAllocation.SelectForQuantity(candidate.EntryFills, quantity);
+        if (fills.Count > 0)
+            await _e1.RecordExternalEntryAsync(position, fills, ct);
+        if (!complete && !string.IsNullOrWhiteSpace(position.Symbol))
+            TradeLog.Warn("EXTERNAL-ENTRY-EVIDENCE-PARTIAL", position.Symbol,
+                $"lifecycle={position.Id} qty={LogOptions.N(quantity)} covered={LogOptions.N(covered)} basis={position.EntryBasis} " +
+                "— биржевая история не покрывает подхваченный объём; outcome останется unresolved до подтверждения входа");
     }
 
     /// <summary>Phase 1.7: долив external-объёма в существующий lifecycle (бот/external один символ).</summary>
@@ -2466,7 +2499,7 @@ public sealed class TradingEngine : IAsyncDisposable
             if (live.Quantity <= 0m)
             {
                 if (live.Protection != null) await _orderExecutor.CancelProtectionAsync(live, ct);
-                MarkLifecycleClosed(live.Id);
+                await MarkLifecycleClosedAsync(live, sold, 0, "ExternalManualExit", ct);
                 await _positionManager.RemovePositionAsync(live.Id, ct);
                 await _e1.RefreshOutcomeAsync(live.Id, "ExternalManualExit", live.DustExchangeQuantity, ct);
                 OnPositionClosed?.Invoke(trade);

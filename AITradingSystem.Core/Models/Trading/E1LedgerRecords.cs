@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace AITradingSystem.Core.Models.Trading;
 
 /// <summary>E1: execution provenance. Never infer this from the AI role or from a balance change.</summary>
@@ -106,6 +108,15 @@ public sealed record OutcomeLedgerRecord : LedgerRecord
     public required OutcomeStatus Status { get; init; }
     public required Enums.OrderSide Side { get; init; }
     public string EntryBasis { get; init; } = string.Empty;
+
+    /// <summary>
+    /// Blocker 8: вход не подтверждён биржевой историей (external adoption с estimated entry,
+    /// оборванная evidence). Такая запись остаётся Unresolved: observed exit может превышать
+    /// подтверждённый entry, и это не повод ронять весь reconcile исключением.
+    /// Поле пишется только когда true — payload hash ранее записанных строк не меняется.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool EntryEvidenceIncomplete { get; init; }
     public decimal RequestedQuantity { get; init; }
     public decimal RoundedQuantity { get; init; }
     public decimal EntryQuantity { get; init; }
@@ -137,6 +148,7 @@ public sealed record OutcomeLedgerRecord : LedgerRecord
 
     /// <summary>Conservative E2 eligibility; closed does not by itself mean statistically usable.</summary>
     public bool IsStatisticallyUsable => Status == OutcomeStatus.Closed
+        && !EntryEvidenceIncomplete
         && string.IsNullOrWhiteSpace(UnresolvedReason)
         && !string.IsNullOrWhiteSpace(DecisionId)
         && ExitQuantity + DustQuantity == EntryQuantity
