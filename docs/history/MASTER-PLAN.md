@@ -1,7 +1,8 @@
 # AITradingSystem — единый мастер-план
 
 **Дата консолидации:** 2026-11-27  
-**Последнее обновление:** 2026-11-28 — шаг 11: Phase 1.7 закрыта в коде поверх pre-finish коммита `740251e`: durable `BotOrderIds` (собственные входы бота не загрязняют VWAP ручного остатка), перепроверка баланса перед операторским Adopt (отказ по устаревшему снимку, `EXTERNAL-ADOPT-STALE`), ручная докупка поверх бот-позиции в Confirm/Off остаётся кандидатом без автоподхвата, Release-baseline уменьшается вслед за биржей (`EXTERNAL-RELEASE-CLAMP`), раздельная атрибуция PnL Mixed при ручной продаже (`BotEntryPrice`), case-insensitive восстановление леджера, обновление списка кандидатов по событию аккаунта, новые юнит-тесты. Сборка/тесты не выполнялись (правка кода без прогона); fault-injection приёмка 1.7 остаётся в `[accept]` и включена в soak Phase 3.1. Предыдущий шаг 10: Phase 1.6 закрыта в коде: ADX на RMA Уайлдера + фикс равенства +DM==−DM, SMA-затравка EMA (конвенция TA-Lib), RSI плоского рынка → 50, Supertrend без транзиентной нулевой полосы, scale-free OBV.Trend, закрытие свечи по биржевому флагу «x» (`OHLCV.ClosedByExchange`, часы — fallback), пороги ADX 20/25 перенесены в `ScoringWeightsConfig`, версия формул `indicators=2` пишется в E1 GateVersions. Сборка/тесты не выполнялись (правка кода без прогона); эталонные юнит-тесты TA-Lib/TradingView и разметка старых бакетов остаются в `[accept]`. Цикл «1.6 фикс → soak 24–72 ч → анализ → коррекция»: следующий этап — soak. Предыдущий шаг 9: P0.9 принят заказчиком («будем считать закрытым»), Phase 1.7 разблокирована; порядок работ перестроен в цикл «1.6 фикс → soak 24–72 ч → анализ → коррекция». Предыдущий шаг 8: внесены корректировки заказчика: Phase 1.6 (корректность формул индикаторов), Phase 1.7 (управляемый подхват ручных/external позиций, Blocker 7), протокол сбора логов и soak в Phases 2/3, предусловия и расширение калибровки P2.6 (Phase 4.3), измерение цены/пользы Shadow (Phase 7). Это правка плана; код по новым пунктам не изменялся, сборка/тесты/runtime не выполнялись. Предыдущий шаг 7: Phase 1.5 «защита в глубину» закрыта в коде (fail-safe evidence, один terminal close на lifecycle, баланс-контроль принудительного MARKET, external-identity, алерт oversell).  
+**Последнее обновление:** 2026-11-30 — шаг 12: анализ предоставленных логов 2026-11-28/29 (`trading/trades/exchange/ai-native/news`). Добавлен runtime-аудит Часть II.1a и Blocker 8: external DASH adoption использует mark-price-estimate после отказа `myTrades` `-1127` (lookback 72 ч > лимита 24 ч), double-prefixed external decision identity, 12 `E1-EVIDENCE-DEFERRED`, 156 `RECON-FAIL` unknown/mismatched decision, concurrent enumeration в `E1Runtime.ReconcileAsync`, invalid outcome после единственного MARKET close и повторный детект того же external-объёма. Повторной продажи в логах нет; validated net PnL нет. WS-recovery всё ещё churn (ENJ/STRAX/DASH), soak не пройден: ~22 ч суммарно с рестартами, сменой config hash и GPU/backend, без build hash/версии формул/телеметрии памяти. Новых bot entry fills нет; 29.11 пять BTTC candidates отклонены liquidity gate. Обновлены Phases 1.7/2.3/2.4/2.6/3.1/7/10 и ближайший порядок. Это правка плана по логам; код не изменялся, сборка/тесты/runtime не выполнялись.  
+**Предыдущее обновление:** 2026-11-28 — шаг 11: Phase 1.7 закрыта в коде поверх pre-finish коммита `740251e`: durable `BotOrderIds` (собственные входы бота не загрязняют VWAP ручного остатка), перепроверка баланса перед операторским Adopt (отказ по устаревшему снимку, `EXTERNAL-ADOPT-STALE`), ручная докупка поверх бот-позиции в Confirm/Off остаётся кандидатом без автоподхвата, Release-baseline уменьшается вслед за биржей (`EXTERNAL-RELEASE-CLAMP`), раздельная атрибуция PnL Mixed при ручной продаже (`BotEntryPrice`), case-insensitive восстановление леджера, обновление списка кандидатов по событию аккаунта, новые юнит-тесты. Сборка/тесты не выполнялись (правка кода без прогона); fault-injection приёмка 1.7 остаётся в `[accept]` и включена в soak Phase 3.1. Предыдущий шаг 10: Phase 1.6 закрыта в коде: ADX на RMA Уайлдера + фикс равенства +DM==−DM, SMA-затравка EMA (конвенция TA-Lib), RSI плоского рынка → 50, Supertrend без транзиентной нулевой полосы, scale-free OBV.Trend, закрытие свечи по биржевому флагу «x» (`OHLCV.ClosedByExchange`, часы — fallback), пороги ADX 20/25 перенесены в `ScoringWeightsConfig`, версия формул `indicators=2` пишется в E1 GateVersions. Сборка/тесты не выполнялись (правка кода без прогона); эталонные юнит-тесты TA-Lib/TradingView и разметка старых бакетов остаются в `[accept]`. Цикл «1.6 фикс → soak 24–72 ч → анализ → коррекция»: следующий этап — soak. Предыдущий шаг 9: P0.9 принят заказчиком («будем считать закрытым»), Phase 1.7 разблокирована; порядок работ перестроен в цикл «1.6 фикс → soak 24–72 ч → анализ → коррекция». Предыдущий шаг 8: внесены корректировки заказчика: Phase 1.6 (корректность формул индикаторов), Phase 1.7 (управляемый подхват ручных/external позиций, Blocker 7), протокол сбора логов и soak в Phases 2/3, предусловия и расширение калибровки P2.6 (Phase 4.3), измерение цены/пользы Shadow (Phase 7). Это правка плана; код по новым пунктам не изменялся, сборка/тесты/runtime не выполнялись. Предыдущий шаг 7: Phase 1.5 «защита в глубину» закрыта в коде (fail-safe evidence, один terminal close на lifecycle, баланс-контроль принудительного MARKET, external-identity, алерт oversell).  
 **Область:** все планы/трекеры/журналы из `docs/history/`, плюс связанные операционные документы `docs/SETUP-WINDOWS.md`, `docs/LOGGING.md`, `docs/E1-LEDGER.md`.  
 **Статус документа:** это единый читаемый план и сводка состояния. Сам факт консолидации не является сборкой, тестом, runtime-приёмкой или доказательством торговой готовности.
 
@@ -226,17 +227,42 @@
 # Часть II. Текущий baseline и блокеры
 
 Источник: `PLAN-PROFIT-ENGINE-ext.md`, логи 2026-11-26 17:28–20:22 (+03:00).  
-Источник обновления: логи 2026-11-27 15:48–22:02 (+03:00) (`trading/exchange/trades/news`), `trades.json`, `positions.json`, `execution_journal.json`, `risk_state_*.json`.
+Источник обновления: логи 2026-11-27 15:48–22:02 (+03:00) (`trading/exchange/trades/news`), `trades.json`, `positions.json`, `execution_journal.json`, `risk_state_*.json`.  
+Источник шага 12: предоставленные логи 2026-11-28/29 (`trading/trades/exchange/ai-native/news`, +03:00). E1 JSONL/state-файлы и отдельный `ai` inference-канал не предоставлены; точное соответствие бинарников checkout не подтверждено build hash.
 
 ## 1. Что подтверждено
 
-- Demo-окружение, REAL ORDERS, не Paper.
-- EngineOnly/Shadow: LLM не наблюдался в критическом пути.
-- Active universe: DOGE/DASH/XRP/ENJ/BNB; stable/benchmark/unavailable исключены.
-- OCO submit/accept и trailing replacement подтверждены REST-ответами.
-- User-data stream 410 → explicit polling fallback.
-- Risk-state restore и equity/free/locked snapshots наблюдались.
-- REST-прогрев отделён от live confirmation.
+Текущий baseline по логам 28–29.11 (детали и счётчики — §1a):
+
+- Demo-окружение, REAL ORDERS, не Paper; user-data stream `410` → explicit `POLLING-FALLBACK` 20 с.
+- EngineOnly/Shadow: LLM не применялся к принятому решению; 29.11 два late-veto BTTC (~15.9/10.1 с) не повлияли на исход, кандидаты уже отклонены liquidity gate.
+- Active universe: **7 пар** BTTC/DOGE/DASH/XRP/ENJ/STRAX/BNB; BTC/ETH benchmark, USDC/FDUSD stablecoin, FLR `exchange_not_trading` исключены. Прежний baseline «5 пар, BTTC/STRAX отключены» к этим логам не относится.
+- OCO submit/accept и trailing replacement для external DASH подтверждены REST-ответами 28.11; новых bot entry fills 28–29.11 нет.
+- Risk-state restore, equity/free/locked и `valuation_complete=True` наблюдались; ложной просадки 50% нет. Изменение equity/daily PnL не является net outcome стратегии.
+- REST-прогрев отделён от live confirmation, но per-symbol recovery всё ещё вызывает quarantine/resubscribe/reconnect churn.
+- `[code]`-фиксы Phases 1.5–1.7 присутствуют в поведении частично (external Confirm, OCO, fail-safe evidence), но E1 identity/outcome/replay и soak-приёмка не закрыты.
+
+## 1a. Runtime-аудит 2026-11-28/29 (шаг 12)
+
+**Окно и валидность soak.** `trading-20261128`: 15:54:21–23:59:50, 7 стартов логгера, рестарты и разрывы; `trading-20261129`: 00:00:39–13:53:52, рестарт 12:13. Суммарно ~22 ч, но **не непрерывный ≥24 ч soak на замороженной версии**: менялись config hash (`e6a281f6…` → `01281bd1…`) и GPU/backend (RX590/Vulkan 23/41 → RTX3060 CPU-попытки → RTX3060/Vulkan 40/41). `build_hash`, `indicators=`/GateVersions и heartbeat working-set/private-bytes/handles в логах не найдены. Отдельного `ai` inference-канала нет; `ai-native` содержит только загрузку/буферы llama.cpp.
+
+**Счётчики — сырые строки `trading`, repeats не разворачивались; `trading` и `trades` не суммируются.**
+
+| Класс | 28.11 | 29.11 | Вывод |
+|---|---:|---:|---|
+| PRE-SCORE / ENGINE-SIGNAL | 695 / 628 | 212 / 183 | Сигналы есть, достоверных новых входов нет |
+| OUTCOME | 3397 | 1694 | 28: market-data 1684, execution-state 1016, HOLD 695, КУПЛЕНО 1 (external), ЗАКРЫТО 1; 29: market-data 1482, HOLD 207, liquidity 5 |
+| RECON-FAIL | 159 | 0 | 28: 156 unknown/mismatched decision, 1 `-1021`, 1 concurrent enumeration, 1 invalid outcome |
+| E1-EVIDENCE-DEFERRED / REPLAYED | 12 / 0 | 0 / 0 | Отложенная evidence не догнала факты в наблюдаемом окне |
+| DATA-STALE / QUARANTINE / RESUBSCRIBE | 194 / 133 / 649 | 47 / 31 / 168 | ENJ/STRAX/DASH; escalation 22 / 3 |
+| MONITOR-LAG | 104 (5.0–15.4 с) | 0 | Сопровождение DASH шло с лагом > порога 2 с |
+| ENGINE-ENTRY / liquidity reject | 0 / 0 | 5 / 5 | BTTC candidates отклонены: avg volume 798/835 < 15000 quote |
+| LLM-VETO-LATE | 0 | 2 | Shadow, >10 с, не применён; utility не измерена |
+| HTTP non-200 (exchange) | 400×8, 410×5 | 400×2, 410×1 | `-1127`×5, `-2011`×2, `-1021`×1 на 28; `-1021`×2 на 29; 429/-1003 не наблюдался |
+
+**Инцидент external DASH 28.11 (Blocker 8).** 21:06 `myTrades` lookback 72 ч отклонён `-1127`; adoption `Confirm` qty=4.995 entry=35.07 `basis=mark-price-estimate`. E1 присвоил `decision=external:external:<lifecycle>`; attach/protection writes отложены (`E1-EVIDENCE-DEFERRED`), reconcile падал по unknown/mismatched decision. OCO и 6 trailing replacements при этом приняты биржей. 21:40 — `InvalidOperationException: Collection was modified` в `E1Runtime.ReconcileAsync`. После рестартов созданы recovery-связки, но 23:32 Stop-Loss закрыл позицию единственным MARKET sell (id `810032499`, exit 35.14, fee 0.1755243); сразу `LedgerConflictException: Outcome quantity/risk/fee is invalid`, затем повторный `EXTERNAL-POSITION-DETECTED` того же qty с entry 35.14. Human PnL 0.1741 основан на оценочном entry и **не является validated net PnL**. Второй sell-order в exchange-логе отсутствует; повторный детект трактуется как stale balance/identity-проблема, а не доказанная фантомная продажа.
+
+**Что остаётся открытым.** Исправить chunking `myTrades` ≤24 ч, каноническую external identity и durable recovery, валидацию/repair outcome при estimated entry и trailing stop выше entry, потокобезопасный снимок при reconcile, drain отложенной evidence, защиту от повторного adoption только что закрытого объёма. Закрыть per-stream isolation/backoff, build/formula/resource-телеметрию, затем повторить замороженный soak с fault-injection. E0/E1/soak/Shadow-utility не закрываются этим аудитом.
 
 ## 2. Главные блокеры
 
@@ -254,11 +280,15 @@ ENJ/DASH recovery вызывает repeated resubscribe/reconnect и затра�
 
 Подтверждение 2026-11-27: DASH `stale-kline` → `ws-disconnected` → `DATA-QUARANTINE 300 s` в 16:51–16:56, `MONITOR-LAG` 5.1–15.3 s при пороге 2 s, 133 × `DATA-STALE`, 82 × `DATA-QUARANTINE`, 84 × `DATA-WS-RECONNECT` за прогон. Сопровождение открытой позиции шло на протухших данных.
 
+Подтверждение 2026-11-28/29 (шаг 12): churn сохраняется. 28.11: ENJ 82 quarantine/265 resubscribe, STRAX 30/171, DASH 21/210; 22 operator escalation; `MONITOR-LAG` до 15.4 с при сопровождении external DASH. 29.11: 31 quarantine/168 resubscribe/3 escalation, снова ENJ/STRAX/DASH. Часто depth свежий, kline молчит. `[accept]` Phase 1.3 не закрыт.
+
 ### Blocker 3: нет достоверного net outcome ledger
 
 Изменение USDT-баланса не является net PnL. Нет связанной цепочки entry/protection/exit/fees/net R.
 
 **Требование:** E1 machine-readable ledger с реальными fills, комиссиями, protection resolution и idempotent outcomes.
+
+**Статус после шага 12:** `[partial]`. Контракты/runtime wiring есть, но 28.11 external DASH показал unknown/mismatched decision, deferred evidence без replay, invalid outcome после close и повторный детект объёма. Human OUTCOME и balance delta не принимаются как net R. E1 JSONL для сверки не предоставлен.
 
 ### Blocker 4: E0 не закрыт
 
@@ -295,6 +325,20 @@ ENJ/DASH recovery вызывает repeated resubscribe/reconnect и затра�
 - Kill-switch (`KillSwitchAutoCloseOnRiskBreach=true`) закрывает только позиции из `positions.json` — вручную купленные монеты не будут проданы даже при панике.
 
 **Требование:** управляемый подхват external-позиций с согласием оператора, защитой только свободного объёма, per-symbol ledger бот/external и включением в риск-учёт и kill-switch. Внешние ордера по-прежнему не отменяются. Решение — Phase 1.7; предусловие — закрытый P0.9.
+
+**Статус после шага 12:** `[code]` + `[runtime]` частично: Confirm-подхват, OCO/trailing и risk-учёт наблюдались, но lifecycle/E1 не замкнут (Blocker 8). Fault-injection приёмка остаётся открытой.
+
+### Blocker 8: external adoption ломает E1 identity/outcome и историю fills (логи 2026-11-28)
+
+Факты: `myTrades` с lookback 72 ч отклоняется Binance `-1127` (>24 ч между start/end) → fallback `mark-price-estimate`; external decision получает double prefix `external:external:`; attach/protection evidence откладывается и не replay-ится в окне; reconcile падает по unknown/mismatched decision и один раз по concurrent enumeration; после единственного MARKET close outcome отклоняется как `quantity/risk/fee is invalid`, а тот же external-объём детектится снова. Повторного sell-order в логах нет, но terminal lifecycle и net outcome не доказаны.
+
+**Требование:**
+- `[todo]` Реконструкция VWAP: разбивать lookback на окна ≤24 ч, пагинация/дедуп fills, явный fallback только после исчерпания истории; не терять fee/trade evidence.
+- `[todo]` Каноническая external identity без double prefix; durable decision/intent/lifecycle recovery, совместимая с уже записанными external-строками; recovery не должен создавать новый outcome-конфликт.
+- `[todo]` Outcome validation/repair для estimated entry, trailing stop выше entry и fee conversion: не блокировать весь reconcile из-за уточнимого outcome; финальный net R только при валидных risk/fee/fills.
+- `[todo]` Потокобезопасный снимок коллекций в `E1Runtime.ReconcileAsync`; отложенная evidence должна дренироваться (`E1-EVIDENCE-REPLAYED`) или явно freezing entries с алертом.
+- `[todo]` После terminal close не допускать повторного adoption того же объёма из stale balance; сверка с биржевой историей и lifetime exit budget до нового candidate.
+- `[accept]` Fault-injection: manual buy → Confirm adopt → OCO/trailing → restart → SL/MARKET close → один terminal outcome → нет повторного candidate/sell; lookback >24 ч; stale balance; concurrent reconcile.
 
 ---
 
@@ -387,6 +431,8 @@ ENJ/DASH recovery вызывает repeated resubscribe/reconnect и затра�
 - `[code]` UI: список кандидатов с предлагаемыми entry/SL/TP, ручной ввод цены, согласие с предупреждением «kill-switch закроет и это», колонка Source, кнопка Release; список обновляется по событию аккаунта и кандидатов; баннер о неподхваченных остатках.
 - `[code]` Риск-учёт: exposure/корреляция/MaxOpenPositions включают неподхваченные external-остатки; kill-switch закрывает подхваченные external/Mixed и алертит о неподхваченных (`EXTERNAL-KILLSWITCH`); атрибуция PnL при ручной продаже Mixed раздельная по `ExternalEntryPrice`/`BotEntryPrice`.
 - `[accept]` Fault-injection: ручная покупка → подхват → OCO → ручная частичная продажа → уменьшение → SL на остаток без oversell; рестарт посреди цикла; dust; неторгуемый актив; та же монета, что у бота; Release не оставляет хвостов.
+- `[runtime]` 2026-11-28: Confirm-подхват external DASH, OCO и trailing replacement состоялись, но entry восстановлен как `mark-price-estimate` после `-1127`, E1 identity/outcome не замкнуты (Blocker 8).
+- `[todo]` Исправить Blocker 8 до повторного soak: chunked `myTrades`, canonical external identity, outcome validation/repair, evidence replay, concurrent snapshot, запрет re-adoption только что закрытого объёма.
 
 **Критерий выхода из Phase 1:** нет фантомных позиций; исчезнувшая OCO имеет terminal resolution или explicit unresolved freeze; карантин одного символа не вызывает бесконечный reconnect общего рынка; одна позиция не продаётся дважды; формулы индикаторов сверены с эталонами и версионированы (1.6); ручные позиции либо явно подхвачены с согласием и защитой, либо явно помечены как внешние с алертом — «невидимых» позиций нет (1.7).
 
@@ -426,6 +472,8 @@ decision_id → entry_intent_id → entry_fill(s)
 - `[code]` Protection identity/resolution связан с fills и outcome.
 - `[code]` Balance delta не заменяет fee ledger.
 - `[code]` 2026-11-27: fills идемпотентны по `FillId` в `RecordOrderAsync`/`RecordReportAsync`; правило неизменяемости fills в `JsonE1Ledger` не ослаблено (первый авторитетный exchange trade выигрывает).
+- `[todo]` Шаг 12: `myTrades` для external VWAP должен использовать окна ≤24 ч и пагинацию; `-1127` не должен молча превращать 72-часовой lookback в mark-price fallback без попытки дочитать историю.
+- `[todo]` Шаг 12: attach/protection evidence для external lifecycle должна иметь канонический decision/intent и replay-путь; `E1-EVIDENCE-DEFERRED` без последующего `E1-EVIDENCE-REPLAYED` считается незакрытым инцидентом.
 
 ### 2.4 Шаг 4 — outcomes/restart/polling
 
@@ -438,6 +486,10 @@ decision_id → entry_intent_id → entry_fill(s)
 - `[code]` 2026-11-27: `JsonE1Ledger.MayReplaceOutcome` — открытую (`Unresolved`) запись можно уточнять (protection attach/resolve, trailing replace, partial, reconcile-open) при совпадении `Symbol/EntryIntentId/DecisionId/Side`; финальная запись неизменяема.
 - `[code]` 2026-11-27: `E1Runtime.RecordOutcomeAsync` — повторная запись финального outcome это идемпотентный no-op с `LogDebug`, а не `LedgerConflictException`, обрывавший весь `ReconcileAsync`.
 - `[accept]` 2026-11-27 подтверждено логом: `RECON-FAIL` = 0 и конфликтов outcome = 0 за 17:22–22:02 (было каждые 20 с).
+- `[todo]` Шаг 12: external recovery не должен оставлять double-prefixed decision и unknown/mismatched outcome; recovery-связка обязана приводить к валидному terminal outcome, а не к новому конфликту после close.
+- `[todo]` Шаг 12: валидация `quantity/risk/fee` должна поддерживать estimated-entry и trailing-stop-above-entry случаи без остановки всего reconcile; невалидный net R помечается unresolved/estimate и freezes entries, но не блокирует защиту.
+- `[todo]` Шаг 12: потокобезопасный снимок при `ReconcileAsync`; drain отложенной evidence; после terminal close запрет повторного external candidate по stale balance.
+- `[accept]` Шаг 12: сверить E1 JSONL с exchange history по external DASH 28.11 (entry estimate, fills, fees, protection, close id `810032499`); human OUTCOME pnl=0.1741 не принимается как net outcome.
 
 ### 2.5 Шаг 5 — E1 acceptance
 
@@ -450,8 +502,9 @@ decision_id → entry_intent_id → entry_fill(s)
 
 ### 2.6 Дополнение: протокол сбора логов и features-метаданные
 
-- `[todo]` Build hash + config hash в шапке каждого лога (аудит 26.11: соответствие бинарников checkout не подтверждено).
-- `[todo]` В features-метаданные: версия формул индикаторов (Phase 1.6) + источник закрытия свечи (x-flag/clock).
+- `[partial]` Build hash + config hash в шапке каждого лога: config hash в `SYMBOL-UNIVERSE` есть (28–29.11 менялся), build hash отсутствует; соответствие бинарников checkout не подтверждено.
+- `[todo]` В features-метаданные и стартовой шапке: версия формул индикаторов (Phase 1.6) + источник закрытия свечи (x-flag/clock). В логах 28–29.11 маркеры `indicators=`/GateVersions не найдены.
+- `[todo]` Стартовая шапка run: build hash, config hash, formula/gate versions, effective symbol universe, GPU/backend, режим Demo/Paper/Live, версия external/E1 контрактов — чтобы soak был атрибутируем без ручного сопоставления файлов.
 
 **Критерий выхода из Phase 2:** каждый statistically usable outcome связан с реальными entry/exit fills, комиссиями, protection resolution и initial risk.
 
@@ -481,6 +534,8 @@ Checklist:
 - `[todo]` Ротация на время soak: поднять `MaxFileSizeMb`/`RetainedFileCount`, проверить бюджет роста каналов (`exchange` при `LogHttpTraffic` растёт быстрее всех).
 - `[todo]` Телеметрия ресурсов в heartbeat: working set/private bytes, VRAM, handles, перцентили latency инференса (метрик памяти в коде сейчас нет).
 - `[accept]` Отчёт soak: счётчики событий по классам, unresolved=0, тренд памяти плоский, latency в пределах; masking перед передачей наружу.
+- `[runtime]` Шаг 12: предоставленные 28–29.11 логи **не являются пройденным soak** — ~22 ч суммарно, рестарты/разрывы, смена config hash и GPU/backend, отсутствуют build hash/formula version/resource heartbeat, E1 JSONL и ai inference-канал. Повторный soak требуется после фикса Blocker 8 и телеметрии.
+- `[todo]` В fault-injection добавить сценарии Blocker 8: lookback >24 ч, external Confirm adopt, restart посреди lifecycle, trailing stop выше estimated entry, MARKET close, stale balance re-detect, concurrent reconcile, deferred evidence replay.
 
 **Критерий выхода из Phase 3:** E0 закрыт на Demo. Без этого нельзя строить EdgeGate как основание для Live.
 
@@ -641,6 +696,11 @@ IGNORE: listing, partnership, upgrade — не является разрешен
 - `[todo]` Измерить пользу Shadow: парные решения engine vs engine+model, latency-цена, ресурсная цена (~9 ГБ весов + KV/буферы; на RX590 — 23/41 оффлоад). Правило: Shadow остаётся только при измеримой пользе; на слабом железе дефолт Off (модель не грузится, `TradingEngine.cs:276`).
 - `[accept]` Отчёт «цена/польза Shadow» до решения о VetoOnly.
 
+Наблюдение 2026-11-29 (шаг 12): роль `Shadow`, два `LLM-VETO-LATE` по BTTC (`latency_ms=15857` и `10093` при бюджете 10 с), `within_budget=False`, к принятому решению не применены. Оба кандидата уже отклонены liquidity gate, поэтому это не veto-blocked trades и не измерение пользы. Отдельный `ai` inference-канал не предоставлен; prompt/response, KV-reuse, дегенерат и распределение latency не аудируются. `ai-native` подтверждает загрузку/буферы, но не utility. NEWS-RESP 29.11 имел `elapsed_ms=18427`; задержку news и LLM нужно разделять в метриках.
+
+- `[todo]` Писать run-шапку AI: model/native hashes, backend/offload, ctx/thinking budget, роль; отдельно latency news vs inference vs end-to-end decision.
+- `[todo]` Собирать paired engine vs engine+model исходы даже для rejected/late candidates; не засчитывать liquidity/data reject как пользу veto.
+
 **Критерий выхода из Phase 7:** LLM может только запретить и объяснить; её польза измерена в R.
 
 ## Phase 8. E6: исполнение, post-only и защита
@@ -739,9 +799,9 @@ slippage_vs_arrival = side_sign * (fill_price - arrival_mid) / initial_risk
 - `[todo]` Воспроизводимая поставка и откат версии.
 - `[code]` 2026-11-27: устранены сборочные дефекты `AITradingSystem.Services` — отсутствующий `using AITradingSystem.Services.Analysis` в `E1Runtime.cs` (CS0246 `EngineScore`) и разыменование `stored.Error` → `stored?.Error` (CS8602). Сборка/тесты в этом проходе не выполнялись; факт запуска подтверждён runtime-логом заказчика 15:48–22:02.
 - `[todo]` Метрики гейтов, отказов, latency, деградации; Telegram alerts.
-- `[todo]` Effective config hash в каждом run.
-- `[accept]` Logging acceptance: объём, отсутствие полных тел при Summary, no WRN spam, masking, rotation, AI/native separation.
-- `[todo]` README/assessment обновляются после каждой runtime-приёмки.
+- `[partial]` Effective config hash в каждом run: в `SYMBOL-UNIVERSE` присутствует, но менялся между 28 и 29.11; build hash и стартовая шапка версий отсутствуют.
+- `[accept]` Logging acceptance: объём, отсутствие полных тел при Summary, no WRN spam, masking, rotation, AI/native separation. Замечания шага 12: повторные `EXTERNAL-DUST`/`DATA-STREAM-DIAG`/`OUTCOME execution-state` создают шум; нужен dedup/escalation вместо бесконечного повтора; отдельный `ai` inference-канал должен собираться вместе с `ai-native`.
+- `[todo]` README/assessment обновляются после каждой runtime-приёмки. Шаг 12 обновляет MASTER-PLAN по логам 28–29.11; README синхронизируется отдельным шагом.
 
 Операционные документы:
 
@@ -865,16 +925,17 @@ LLM вне критического пути; её польза измерена
 
 ## Ближайший исполнимый порядок
 
-Обновлено 2026-11-28: P0.9 принят заказчиком; согласован цикл «фикс → soak → анализ → коррекция».
+Обновлено 2026-11-30 (шаг 12): анализ логов 28–29.11 показал, что предыдущий soak невалиден и external/E1 lifecycle не замкнут. Цикл остаётся «фикс → замороженный soak → анализ → коррекция», но ближайший фикс теперь Blocker 8 + телеметрия, а не статистика.
 
-1. ~~**Phase 1.5 / Blocker 5:** идемпотентность закрытия в глубину~~ — `[code]` внесено 2026-11-28 (шаг 7); Demo-регрессия включена в soak.
-2. ~~**Phase 1 / P0.9:**~~ — закрыт 2026-11-28 решением заказчика; регрессии перенесены в fault-injection сессии Phase 3.1.
-3. **Phase 1.6:** фикс формул индикаторов (ADX RMA, x-flag, EMA-seed, edges) + эталонные тесты + версия формул в E1. ← **следующий шаг**; вместе с 2.6 (build/config hash в логах) и телеметрией heartbeat из 3.1 — чтобы soak сразу писал пригодные для анализа логи.
-4. ~~**Phase 1.7 / Blocker 7:** управляемый подхват external-позиций~~ — `[code]` внесено 2026-11-28 (шаг 11, поверх `740251e`): Confirm-режим, защита free-объёма, kill-switch и риск-учёт включают external; fault-injection приёмка остаётся в `[accept]` и включена в soak. Режим по умолчанию Confirm.
-5. **Soak-прогон (Phase 3.1) на замороженной версии:** ≥24 ч минимум, цель 48–72 ч с пересечением 00:00 UTC + fault-injection сессии 2–4 ч (обрыв WS, дрейф часов, рестарт с позицией, гонка OCO, dust, 429, ручное вмешательство). Версия формул/конфиг не меняется посреди прогона.
-6. **Анализ логов → коррекция:** отчёт soak (unresolved=0, память плоская, latency в пределах), сверка индикаторов с эталонами на живых данных, разбор инцидентов → правки → при изменении формул/фич новая версия и повторный soak только затронутых сценариев.
-7. **Phase 8.3 / 8.1 / P0.3a:** защита от ATR, post-only по стакану, per-stream изоляция — по результатам анализа; повторные точечные прогоны вместо полного soak, если фичи не менялись.
-8. **Phase 7 + 7.1:** бюджет LLM-veto по фактической latency из soak-логов; отчёт «цена/польза Shadow».
-9. **Phase 2 / E1 acceptance:** параллельно проверяется на материале soak — цепочка decision/fill/protection/outcome, restart/polling, fees/net R.
-10. **Phase 3 / E0 formal close** + **Phase 8.4 → Phase 4/5:** anti-chase и P2.6 — только на outcomes после фикса формул; 24–72 ч логов для калибровки весов недостаточно, нужна выборка сделок (недельный+ горизонт Demo).
-11. **Phase 4–11:** статистика, EdgeGate, события, LLM-роли, исполнение, капитал, надёжность, Live ramp-up.
+1. ~~**Phase 1.5 / Blocker 5:** идемпотентность закрытия в глубину~~ — `[code]`; повторных продаж 28–29.11 не наблюдалось, но Demo-регрессия остаётся в fault-injection.
+2. ~~**Phase 1 / P0.9:**~~ — закрыт решением заказчика; исторические регрессии перенесены в Phase 3.1.
+3. ~~**Phase 1.6:** формулы индикаторов~~ — `[code]`; эталонная сверка и версия в логах/E1 остаются `[accept]`/`[todo]` (2.6).
+4. ~~**Phase 1.7 / Blocker 7:** external Confirm/OCO/risk/kill-switch~~ — `[code]` + частичный `[runtime]`; **не закрыт** из-за Blocker 8.
+5. **Blocker 8 / Phases 1.7 + 2.3/2.4:** chunked `myTrades` ≤24 ч, canonical external identity/recovery, outcome validation/repair, evidence replay, concurrent snapshot, запрет re-adoption после terminal close. ← **следующий исполнимый шаг**.
+6. **Phase 1.3 / P0.3a:** per-stream isolation/backoff для ENJ/STRAX/DASH; здоровые пары не теряют freshness; operator escalation без бесконечного одинакового цикла.
+7. **Phases 2.6 + 3.1 + 10:** build/config/formula/gate run-шапка, resource heartbeat, dedup шумных алертов, сбор E1 JSONL/state и отдельного `ai` inference-канала; ротация под soak.
+8. **Повторный soak (Phase 3.1) на замороженной версии:** ≥24 ч непрерывно, цель 48–72 ч с пересечением 00:00 UTC + fault-injection 2–4 ч, включая сценарии Blocker 8, WS, дрейф часов, рестарт с позицией, гонку OCO, dust, 429, ручное вмешательство. Конфиг/формулы/backend не менять посреди прогона.
+9. **Анализ soak → E1/E0 acceptance:** unresolved=0, evidence replayed, один terminal outcome, validated fees/net R, память/latency в пределах; сверка индикаторов с эталонами. Только после этого formal close Phase 2/3.
+10. **Phase 7 + 7.1:** бюджет LLM-veto по фактической latency и отчёт «цена/польза Shadow»; late-veto и liquidity/data rejects не смешивать.
+11. **Phase 8.3/8.1/8.4 → Phase 4/5:** защита/post-only/anti-chase и P2.6 только на валидных outcomes после фикса формул; нужна выборка сделок, а не 24–72 ч сырых логов.
+12. **Phase 4–11:** статистика, EdgeGate, события, LLM-роли, исполнение, капитал, надёжность, Live ramp-up. Live запрещён до E0 и подтверждённого edge.

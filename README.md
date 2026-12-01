@@ -27,7 +27,7 @@ LLM: Off / Shadow / VetoOnly / Explainer — вне детерминирован
 - `AITradingSystem.Services/Trading/ReconciliationService.cs` — user-data stream, инвентаризация ордеров/позиций.
 - `AITradingSystem.Core/RiskManagement/` — просадка, дневной лимит, портфельный риск, сайзинг, комиссии.
 
-**Текущий runtime-baseline:** в логах 26.11 после 17:28 решения имеют `source=EngineOnly`, LLM настроена как `Shadow`. Это подтверждает отсутствие ожидания модели в наблюдаемом детерминированном пути, но не закрывает приёмку всех ролей. Модель не должна самостоятельно открывать/закрывать позицию; защита не зависит от LLM. Код содержит соответствующие изменения, однако их полнота для всех legacy-путёв требует проверки.
+**Текущий runtime-baseline (логи 28–29.11.2026):** решения имеют `source=EngineOnly`, LLM настроена как `Shadow` и не применялась к принятому решению; два late-veto 29.11 опоздали относительно бюджета и не повлияли на исход. Это подтверждает отсутствие ожидания модели в наблюдаемом детерминированном пути, но не закрывает приёмку всех ролей и не измеряет пользу Shadow. Модель не должна самостоятельно открывать/закрывать позицию; защита не зависит от LLM. Новых bot entry fills в этом окне не было; external DASH был подхвачен в `Confirm` и закрыт одним MARKET sell, но E1 lifecycle/net outcome не замкнут. Подробности и открытые блокеры — в [MASTER-PLAN.md](docs/history/MASTER-PLAN.md).
 
 ## Важное о режимах торговли
 
@@ -64,9 +64,11 @@ LLM: Off / Shadow / VetoOnly / Explainer — вне детерминирован
 - Собственные входы бота запоминаются в `data/state/external_positions.json` (`BotOrderIds`) и исключаются из реконструкции VWAP ручного остатка даже после закрытия позиции. Отпущенный через `Release` объём уменьшается вслед за биржей, если оператор продал часть отпущенного (`EXTERNAL-RELEASE-CLAMP`).
 - При ручной продаже Mixed-позиции PnL атрибутируется раздельно: external-часть от цены external-входа, bot-часть от цены входа бота до смешивания (`BotEntryPrice`).
 
+> **Известное ограничение (Blocker 8, логи 28.11):** реконструкция VWAP через `myTrades` с lookback 72 ч отклоняется Binance (`-1127`, окно >24 ч), после чего используется `mark-price-estimate`. В наблюдаемом external DASH lifecycle E1 identity/outcome и replay отложенной evidence не замкнулись; после close тот же объём был повторно детектирован как external. Повторной продажи в логах нет, но validated net PnL нет. До исправления не считайте external PnL достоверным и не используйте этот сценарий как пройденную приёмку.
+
 ### Список символов
 
-`Trading:Symbols=[]` в `appsettings.json` **не означает пустой список**, если рядом есть `symbols.json` с непустым реестром. В предоставленном репозитории `symbols.json` задаёт 12 пар, включая `USDCUSDT` и `FDUSDUSDT`. В новом runtime-логе 26.11 после 17:28 активны **5 пар**: `DOGEUSDT,DASHUSDT,XRPUSDT,ENJUSDT,BNBUSDT`. `FLRUSDT` исключён как `exchange_not_trading`; BTC/ETH используются как benchmark, USDC/FDUSD исключены из трендовых входов, BTTC/STRAX отключены в реестре. Фактический список всегда определяется эффективным конфигом и доступностью окружения.
+`Trading:Symbols=[]` в `appsettings.json` **не означает пустой список**, если рядом есть `symbols.json` с непустым реестром. В предоставленном репозитории `symbols.json` задаёт 12 пар, включая `USDCUSDT` и `FDUSDUSDT`. В логах 28–29.11 активны **7 пар**: `BTTCUSDT,DOGEUSDT,DASHUSDT,XRPUSDT,ENJUSDT,STRAXUSDT,BNBUSDT`. `FLRUSDT` исключён как `exchange_not_trading`; BTC/ETH используются как benchmark, USDC/FDUSD исключены из трендовых входов. Прежний baseline «5 пар, BTTC/STRAX отключены» к этим логам не относится. Фактический список всегда определяется эффективным конфигом и доступностью окружения.
 
 ## Быстрый старт
 
@@ -99,99 +101,67 @@ dotnet build AITradingSystem.sln --configuration Release -p:LlamaGpuBackends=non
 - Модель и native-библиотеки не включены в репозиторий. На целевой машине настройте `AI:ModelPath` и раскладку библиотек LLamaSharp.
 - Ключи шифруются на целевой машине Windows через `SecretEncryptor`. Не добавляйте открытые ключи, личные конфигурации, логи и модели в Git.
 
-## Runtime-аудит: новые логи 26.11.2026, 17:28–20:22
+## Runtime-аудит: логи 28–29.11.2026
 
-**Дата редакции:** 2026-11-27. Этот раздел заменяет прежний baseline 25.11 и более раннего прогона 26.11; старые выводы о 501 AI-предложении, 11 активных парах и отсутствии OCO **не относятся к новому окну**.
+**Дата редакции:** 2026-11-30. Этот раздел заменяет прежний README-baseline 26.11; исторические аудиты 26–27.11 сохранены в [docs/history/MASTER-PLAN.md](docs/history/MASTER-PLAN.md).
 
-Источники: предоставленные `trading-20261126.txt`, `trades-20261126.txt`, `exchange-20261126.txt`, `ai-20261126.txt`. Время в логах — **+03:00**. Проанализированный checkout: `c9b12c2`; точное соответствие бинарников лога этому checkout не подтверждено build hash.
+Источники: предоставленные `trading-20261128/29.txt`, `trades-20261128/29.txt`, `exchange-20261128/29.txt`, `ai-native-20261128/29.txt`, `news-20261129.txt`. Время в логах — **+03:00**. E1 JSONL/state-файлы и отдельный `ai` inference-канал не предоставлены; точное соответствие бинарников checkout не подтверждено build hash.
 
 ### Что подтверждено
 
-| Область | Новый факт |
+| Область | Факт |
 |---|---|
 | Режим | Binance Demo + REAL ORDERS, не бумажная симуляция |
-| Окно | Около 2 ч 54 м; trading 17:28:42–20:22:24 |
-| Символы | 5 активных пар; причины исключений и config hash записаны при старте |
-| Движок | EngineOnly/Shadow: 189 строк PRE-SCORE, 162 ENGINE-SIGNAL, 189 HOLD |
-| LLM | AI-файл содержит только загрузку модели; inference-запросов/ответов в нём нет, latency и польза модели не измерены |
-| Данные | 339 строк market-data отказов; REST reload отдельно от live confirmation |
-| Исполнение | Новых entry-ордеров не наблюдалось; 2 OCO отправлены и приняты, 2 trailing replacement подтверждены |
-| User-data | 410 POST `/userDataStream` → явный polling fallback каждые 20 с |
-| Реконсиляция | 511 RECON-START; 496 summary с учётом repeats; все сообщают unresolved=0 |
-| Риск | Risk-state restored; equity/free/locked разделены; valuation_complete=True; прежняя ложная просадка 50% не повторяется |
-| Ошибки биржи | 410 userDataStream и 400/-2011 при отмене уже отсутствующей DOGE OCO; явных 429/-1003 нет |
-| PnL | Достоверный закрытый net outcome не восстановлен; изменение баланса не равно прибыли стратегии |
+| Окно | 28.11 15:54–23:59; 29.11 00:00–13:53; суммарно ~22 ч, но с рестартами, разрывами, сменой config hash и GPU/backend |
+| Символы | 7 активных пар; причины исключений и config hash записаны при старте |
+| Движок | EngineOnly/Shadow; новых bot entry fills нет; 29.11 пять BTTC candidates отклонены liquidity gate |
+| Исполнение | 28.11 external DASH: Confirm-подхват, OCO и trailing replacement приняты; один MARKET close FILLED. 29.11 новых order/OCO POST нет |
+| User-data | `410 POST /userDataStream` → явный `POLLING-FALLBACK` 20 с |
+| Реконсиляция | 28.11: 159 `RECON-FAIL`, 12 `E1-EVIDENCE-DEFERRED`, replay не наблюдался; 29.11: `RECON-FAIL=0`. Summary `unresolved=0` сам по себе не закрывает E1/E0 |
+| Данные | ENJ/STRAX/DASH stale-kline/quarantine/resubscribe churn; 28.11 `MONITOR-LAG` до ~15.4 с при пороге 2 с |
+| Риск | Risk-state restored; equity/free/locked разделены; `valuation_complete=True`; ложной просадки 50% нет |
+| Ошибки биржи | `-1127` при `myTrades` lookback >24 ч, `-2011` при отмене отсутствующих ног, `-1021` timestamp с последующим resync; явных `429/-1003` нет |
+| PnL | Human OUTCOME по external DASH основан на `mark-price-estimate`; validated net outcome не восстановлен; изменение баланса не равно прибыли стратегии |
 
-Счётчики — **сырые строки**, если не указано иное. `trading` и `trades` пересекаются и не суммируются. `repeats` нельзя использовать как независимые торговые наблюдения; структурированного decision_id в этих логах нет.
+Счётчики — **сырые строки**, если не указано иное. `trading` и `trades` пересекаются и не суммируются. `repeats` нельзя использовать как независимые торговые наблюдения.
 
-### P0: биржевой выход состоялся, локальная позиция не была корректно закрыта
+### P0/P1: external DASH lifecycle и E1 не замкнуты (Blocker 8)
 
-На старте у DOGE было **5333,661** в локальной позиции и **0,661 free + 5333 locked** на бирже. OCO защищала 5333; хвост 0,661 был явно отмечен как непокрытый.
+28.11 external DASH `4.995` был подхвачен в `Confirm` с entry `35.07` и `basis=mark-price-estimate`, потому что `myTrades` с 72-часовым lookback отклонён Binance `-1127`. E1 присвоил double-prefixed external decision identity; attach/protection evidence откладывалась (`E1-EVIDENCE-DEFERRED`), reconcile сообщал unknown/mismatched decision и один раз падал по concurrent enumeration. OCO/trailing при этом работали на бирже.
 
-Ключевая последовательность 17:42:00:
+23:32 Stop-Loss закрыл позицию единственным MARKET sell (`id=810032499`, exit `35.14`, fee `0.1755243`). Сразу после этого outcome отклонён как `quantity/risk/fee is invalid`, а тот же объём снова детектирован как external. Второй sell-order в exchange-логе отсутствует; это проблема terminal lifecycle/ledger/stale balance, а не доказанная повторная продажа. PnL `0.1741` из human-лога **не является validated net PnL**.
 
-1. `CLOSE-TRIGGER Stop-Loss` → попытка закрыть 5333,661.
-2. Отмена OCO #4786683 вернула `400/-2011 Unknown order list` → `PROTECTION-GONE`.
-3. Account изменился: USDT **4013,95942063 → 4317,47660962**, DOGE остался **0,661 free**, locked исчез.
-4. Бот ограничил продажу свободным остатком 0,661 → dust reject; новый ордер закрытия не отправлен.
-5. Локальная позиция осталась 5333,661. В 17:47:30 manual close повторил тот же путь.
-6. До конца окна recon продолжал сообщать `positions=1`, при этом `protection_missing=0`, `unresolved=0`, `entries_allowed=True`.
+До новых smoke-tests/soak требуется: chunked `myTrades` ≤24 ч, каноническая external identity/recovery, валидация/repair outcome, drain отложенной evidence, потокобезопасный reconcile-снимок и запрет повторного adoption только что закрытого объёма. Детали — Blocker 8 и Phases 1.7/2.3/2.4 в MASTER-PLAN.
 
-Изменение USDT на **+303,51718899** согласуется с продажей 5333 DOGE примерно по 0,0569. Наиболее вероятно исполнение защитной ноги перед отменой. **Это не рассчитанный net PnL**: точные entry/exit fills и комиссии отсутствуют. Нельзя также утверждать, что весь исходный объём был куплен именно этим ботом в данном окне.
+### P0/P1: recovery ENJ/STRAX/DASH всё ещё раскачивает WS
 
-Чтение исходников объясняет пропуск реконсиляции: при unknown list ссылка `Position.Protection` очищается; последующая recon проверяет пропавшую защиту и ищет её ноги через эту ссылку. После очистки terminal fill некуда сопоставить. Polling открытых ордеров/связок не заменяет запрос уже исполненных защитных ног. Это согласующаяся с логом причина, а не подтверждённое исправление.
-
-**Нужно исправить до новых smoke-tests/Live:**
-
-- сохранять identity OCO/ног независимо от текущей ссылки на защиту;
-- на исчезновение OCO запрашивать terminal order/trade history и применять cumulative fill идемпотентно;
-- до разрешения неизвестного состояния блокировать входы и явно сообщать unresolved, а не выдавать успешную recon только по пустому списку открытых ордеров;
-- закрывать основную позицию после подтверждённого выхода; dust 0,661 вести отдельным review-состоянием, не пытаться снова продать 5333,661;
-- связать entry fill, protective fill, fees и outcome; не выводить PnL только из баланса.
-
-Подробные задачи и сценарии приёмки: **P0.9** в активном плане.
-
-### P0: recovery ENJ раскачивает общий рыночный WS
-
-| Символ | REST reload | Live confirmed | Resubscribe | Quarantine |
-|---|---:|---:|---:|---:|
-| DOGE | 38 | 38 | 0 | 0 |
-| DASH | 95 | 86 | 37 | 2 |
-| XRP | 38 | 38 | 0 | 0 |
-| BNB | 38 | 38 | 0 | 0 |
-| ENJ | 98 | 35 | 89 | 28 |
-
-Всего видны **126 resubscribe, 37 reconnect-request, 37 пар WS-DOWN/UP, 30 quarantine и 30 lift**. Это счётчики строк/запросов, не доказательство 37 физических обрывов сокета. Основная проблема сосредоточена в ENJ, но DASH тоже нестабилен.
-
-Карантин на 300 с не прекращает повторяющийся recovery. Молчание одного символа приводит к переподключению общего рыночного сокета и повторному прогреву других пар. Точную причину молчания нельзя установить без per-stream timestamps/message counters и subscribe/ack-трассы; виновник может быть в окружении, подписке или обработке сообщений.
-
-Требуется изоляция проблемной пары, bounded retry/backoff, single-flight/cooldown общего reconnect и раздельная проверка свежести свечей/стакана. Снятие карантина или REST-прогрев не должны означать разрешение входа. Это **P0.3a** в плане.
+28.11: 194 `DATA-STALE`, 133 `DATA-QUARANTINE`, 649 `DATA-WS-RESUBSCRIBE`, 22 operator escalation; ENJ/STRAX/DASH — основные источники. 29.11: 47/31/168 и 3 escalation. Часто depth свежий, kline молчит. Сопровождение external DASH шло с `MONITOR-LAG` 5.0–15.4 с. Требуется per-symbol isolation, bounded retry/backoff, single-flight/cooldown общего reconnect и раздельная свежесть свечей/стакана. Это Phase 1.3 / P0.3a в плане.
 
 ### Что нельзя считать закрытым
 
-- **Entry/post-only:** новых входов не было; fill/cancel/partial/reject lifecycle не проверен.
-- **SL/TP:** постановка/замена OCO подтверждена, но применение биржевого fill к позиции сломано; TP fill не наблюдался.
-- **Emergency/manual close:** оба наблюдаемых закрытия упёрлись в уже проданный объём и dust.
-- **Idempotency/restart:** восстановление risk-state видно; повторное применение terminal fills после restart не проверено.
-- **LLM:** EngineOnly подтверждён, но Off/VetoOnly/late verdict и качество промптов не проверены. Отсутствие AI-вызовов не является доказательством пользы Shadow.
-- **Kill-switch/429:** в этом окне не срабатывали/не наблюдались.
-- **Liveness:** прежнего многочасового зависания цикла здесь не видно, но это не заменяет fault-injection, heartbeat/watchdog и soak ≥24 ч.
-- **Статистическое преимущество:** нет достаточных закрытых outcomes; прибыльность не доказана.
+- **Soak:** предоставленные логи не являются непрерывным ≥24 ч прогоном на замороженной версии; менялись config hash и GPU/backend, отсутствуют build hash, версия формул и resource heartbeat.
+- **Entry/post-only:** новых bot входов не было; fill/cancel/partial/reject lifecycle не проверен.
+- **SL/TP:** постановка/замена OCO подтверждена, но protective fill → terminal outcome → fees/net R не замкнуты; TP fill не наблюдался.
+- **External/manual/kill-switch:** Confirm-подхват и OCO наблюдались, но E1 identity/outcome/replay и запрет re-adoption после close не приняты; kill-switch в окне не срабатывал.
+- **Idempotency/restart:** risk-state restore виден; повторное применение terminal fills и external recovery после restart не проверены.
+- **LLM:** EngineOnly подтверждён, но Off/VetoOnly/Explainer, prompt/response, KV-reuse и польза Shadow не измерены; отдельный `ai` inference-канал отсутствует.
+- **429/liveness:** rate-limit шторм не наблюдался, но fault-injection, heartbeat/watchdog и soak остаются обязательными.
+- **Статистическое преимущество:** нет достаточных валидных закрытых outcomes; прибыльность не доказана.
 
 ### AI/GPU и безопасность логов
 
-Модель Qwen3 GGUF загружена через Vulkan на RX590 GME: ctx=4096, оффлоад **23/41**, CPU fallback. Предупреждение о необходимости llama.cpp **>= b9892** для AMD Polaris/RX590 остаётся. Новый AI-файл не содержит inference-статистики, поэтому прежние 47 с/предложение нельзя переносить на этот прогон.
+28.11: RX590 GME через Vulkan, оффлоад **23/41**; позднее RTX 3060 стартовал с CPU-попытками, затем Vulkan **40/41**. 29.11: RTX 3060 Vulkan **40/41**, model buffer ~7961 MiB, KV Vulkan ~331.5 MiB. CUDA доступен на RTX, но CUDA-инференс в логах не подтверждён. `ai-native` содержит предупреждение о control-looking token `</s>` при загрузке; это не fatal само по себе, но требует отслеживания. Отдельного inference-канала нет, поэтому latency/prompt/KV-reuse/дегенерат не аудируются. NEWS-RESP 29.11 имел задержку ~18.4 с; задержку news и LLM нужно разделять.
 
-Логи содержат inventory активов и account fingerprint. Перед публикацией/передачей наружу применяйте masking; не добавляйте ключи, личные конфиги и полные account dumps в Git.
+Логи содержат inventory активов и account fingerprint. Перед публикацией/передачей наружу применяйте masking; не добавляйте ключи, личные конфиги, полные account dumps, логи и модели в Git.
 
 ### Следующий шаг
 
-1. Закрыть **P0.9**: достоверный exit lifecycle, terminal protective fills, dust и идемпотентность.
-2. Закрыть **P0.3a**: изоляция ENJ/DASH recovery без раскачивания здорового рынка.
-3. Построить **E1**: связанный журнал entry → protection → exit → fees → net R.
-4. Повторить Demo acceptance и суточный soak; только затем оценивать edge и Live.
+1. Закрыть **Blocker 8**: external `myTrades`/identity/outcome/evidence replay/re-adoption.
+2. Закрыть **Phase 1.3 / P0.3a**: изоляция ENJ/STRAX/DASH recovery без раскачивания здорового рынка.
+3. Добавить **run-шапку и телеметрию**: build/config/formula/gate versions, resource heartbeat, dedup шумных алертов, сбор E1 JSONL/state и `ai` inference-канала.
+4. Повторить **замороженный soak ≥24 ч** с fault-injection, затем E1/E0 acceptance; только после этого оценивать edge и Live.
 
-Активный план: [PLAN-PROFIT-ENGINE.md](PLAN-PROFIT-ENGINE.md). Предыдущая полная редакция: [docs/history/PLAN-PROFIT-ENGINE.md](docs/history/PLAN-PROFIT-ENGINE.md).
+Активный план: [docs/history/MASTER-PLAN.md](docs/history/MASTER-PLAN.md). Исторический движок: [docs/history/PLAN-PROFIT-ENGINE.md](docs/history/PLAN-PROFIT-ENGINE.md).
 
 ## Структура репозитория
 
@@ -213,12 +183,13 @@ docs/                        настройка и исторические пл
 - [Настройка Windows](docs/SETUP-WINDOWS.md)
 - [Логирование: каналы, формат, настройки и просмотр](docs/LOGGING.md)
 - [Индекс документации](docs/README.md)
-- [Активный план прибыльного движка](PLAN-PROFIT-ENGINE.md)
+- [Единый мастер-план и текущий baseline](docs/history/MASTER-PLAN.md)
+- [Исторический план прибыльного движка](docs/history/PLAN-PROFIT-ENGINE.md)
 - Исторические планы и журналы лежат в [docs/history/](docs/history/). Они сохранены как контекст разработки и не являются подтверждением текущего состояния сборки или торговой готовности.
 
 ## Статус проверки
 
-При подготовке этой редакции выполнялись **чтение исходников, docs и новых runtime-логов 2026-11-26, 17:28–20:22 (+03:00)**. Изменены только документация и активный план; исходный код не менялся. Компиляция, сборки, тестовые прогоны, GPU-инференс и новые ордера **не выполнялись**. Частичные runtime-подтверждения не означают закрытия всех P0 или торговой готовности.
+При подготовке этой редакции выполнялись **чтение docs и предоставленных runtime-логов 2026-11-28/29 (+03:00)**. Изменены только `README.md` и `docs/history/MASTER-PLAN.md`; исходный код не менялся. Компиляция, сборки, тестовые прогоны, GPU-инференс и новые ордера **не выполнялись**. Частичные runtime-подтверждения не означают закрытия всех P0, прохождения soak или торговой готовности.
 
 ## Лицензия
 
