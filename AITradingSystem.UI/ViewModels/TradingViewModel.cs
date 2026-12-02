@@ -32,6 +32,10 @@ public partial class TradingViewModel : ObservableObject
 	[ObservableProperty]
 	private string _lastSignalText = "Ожидание сигнала...";
 
+	/// <summary>Реальная причина отсутствия входов: recovery/fail-closed, а не вечное «ожидание сигнала».</summary>
+	[ObservableProperty]
+	private string _executionStatusText = "Состояние исполнения ещё не сверено с биржей.";
+
 	/// <summary>Phase 1.7: ручные/external остатки по символам реестра, ещё не подхваченные ботом.</summary>
 	[ObservableProperty]
 	private ObservableCollection<ExternalCandidateRow> _externalCandidates = new();
