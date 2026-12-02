@@ -183,6 +183,32 @@ public sealed class ExecutionQueue : IAsyncDisposable
     }
 
     /// <summary>
+    /// Реконсиляция подтвердила судьбу восстановленного намерения по бирже.
+    /// accepted=true: ордер/связка существовали (даже если уже terminal) — сохраняем дедуп-ключ на TTL.
+    /// accepted=false: биржа не знает ключ и открытого ордера нет — намерение окончательно закрыто.
+    /// В обоих случаях снимаем вечный unresolved, не дожидаясь повторной отправки.
+    /// </summary>
+    public async Task MarkRecoveredIntentAsync(ExecutionIntent intent, bool accepted, string? evidence, CancellationToken ct = default)
+    {
+        if (intent is null || string.IsNullOrWhiteSpace(intent.ClientOrderId)) return;
+        intent.Status = accepted ? ExecutionIntentStatus.Confirmed : ExecutionIntentStatus.Failed;
+        intent.Error = accepted ? null : evidence;
+        intent.UpdatedAtUtc = DateTime.UtcNow;
+        lock (_lock)
+        {
+            _unresolved.RemoveAll(i => i.ClientOrderId == intent.ClientOrderId);
+            if (accepted)
+                _completed[intent.ClientOrderId] = new CachedResult(new RestoredExecution(intent), DateTime.UtcNow, Failed: false);
+            else
+                _completed.Remove(intent.ClientOrderId);
+        }
+        if (_journal != null)
+            await _journal.RecordAsync(intent, ct).ConfigureAwait(false);
+        TradeLog.Decision(intent.Symbol, accepted ? "EXEC-INTENT-RECOVERED" : "EXEC-INTENT-NOT-FOUND",
+            $"{intent.ClientOrderId}: {evidence ?? "reconciled"}");
+    }
+
+    /// <summary>
     /// Забыть ключ: ордер/связка отменены локально, повторная постановка с тем же ключом легитимна
     /// (cancel/replace трейлинга, снятие защиты перед market-закрытием).
     /// </summary>

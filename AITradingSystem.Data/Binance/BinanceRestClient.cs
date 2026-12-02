@@ -432,6 +432,17 @@ public sealed class BinanceRestClient : IBinanceRestClient, IDisposable
         ExchangeLog.OcoCanceled(symbol, orderListId, listClientOrderId);
     }
 
+    public async Task<ProtectiveOrderList> GetOrderListAsync(string symbol, long orderListId = 0, string? listClientOrderId = null, CancellationToken ct = default)
+    {
+        var key = orderListId > 0
+            ? $"orderListId={orderListId}"
+            : $"listClientOrderId={Uri.EscapeDataString(listClientOrderId ?? string.Empty)}";
+        var response = await SendRequestAsync<BinanceOrderListResponse>(
+            $"/api/v3/orderList?symbol={symbol.ToUpperInvariant()}&{key}",
+            HttpMethod.Get, signed: true, ct: ct);
+        return MapToProtection(response, symbol, OrderSide.Sell, 0m, 0m, 0m, 0m, 0m);
+    }
+
     public async Task<List<ProtectiveOrderList>> GetOpenOrderListsAsync(string? symbol = null, CancellationToken ct = default)
     {
         var response = await SendRequestAsync<List<BinanceOrderListResponse>>(

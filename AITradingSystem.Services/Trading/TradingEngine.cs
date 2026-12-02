@@ -304,12 +304,8 @@ public sealed class TradingEngine : IAsyncDisposable
             TradeLog.LlmRole(aiRole.ToString(), _config.AI.Enabled, _config.AI.VetoBudgetSeconds);
             EmitRunHeader(aiRole);
 
-            // P0.5: модель загружается только если роль не Off — детерминированный путь работает без неё.
-            if (aiRole != AiRole.Off)
-                await _aiModel.LoadAsync(ct);
-            else
-                TradeLog.Info("LLM-ROLE-OFF", null, "модель не загружается, вход только из engine setup");
-
+            // P0.5: crash-recovery не ждёт GGUF/LLM. Сначала восстанавливаем identity и сверяем биржу,
+            // иначе после жёсткого выключения защита/позиции остаются без сопровождения на время загрузки модели.
             // P0.3: ключи идемпотентности из журнала намерений — ДО первой торговой операции.
             // Иначе после рестарта повторное закрытие/защита ушли бы вторым ордером.
             var restoredIntents = await _executionQueue.RestoreAsync(ct);
@@ -337,6 +333,12 @@ public sealed class TradingEngine : IAsyncDisposable
             // Колбэки применения филлов/подхвата сирот регистрируются до старта контура.
             _reconciliation.Configure(ApplyExchangeFillAsync, AdoptOrphanPositionAsync);
             await _reconciliation.StartAsync(ct);
+
+            // P0.5: модель загружается только если роль не Off — детерминированный путь работает без неё.
+            if (aiRole != AiRole.Off)
+                await _aiModel.LoadAsync(ct);
+            else
+                TradeLog.Info("LLM-ROLE-OFF", null, "модель не загружается, вход только из engine setup");
 
             // P0.4: граница торгового дня — по часам биржи, а не локального процесса.
             await ConfigureExchangeClockAsync(ct);
@@ -2540,6 +2542,10 @@ public sealed class TradingEngine : IAsyncDisposable
 
     /// <summary>Phase 1.7: режим подхвата external-позиций (Off/Confirm/Auto).</summary>
     public ExternalAdoptionMode ExternalAdoptionMode => _externalPositions.Mode;
+
+    /// <summary>P0.5: причина freeze входов для UI/оператора (пусто = состояние исполнения достоверно).</summary>
+    public string ExecutionStateBlockReason => _reconciliation.ExecutionStateBlockReason;
+    public bool IsExecutionStateTrusted => _reconciliation.IsExecutionStateTrusted;
 
     /// <summary>Phase 1.7: число неподхваченных external-остатков (учитывается в MaxOpenPositions).</summary>
     public int UnadoptedExternalCount => _externalPositions.UnadoptedCount;

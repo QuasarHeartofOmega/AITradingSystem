@@ -43,7 +43,7 @@ public sealed class ReconciliationService : IAsyncDisposable
     public bool UserDataStreamProbeCompleted { get; private set; }
     public bool IsUserDataStreamSupported { get; private set; }
     private string _executionMode = "UNKNOWN";
-    private int _unresolvedStateIssues;
+    private readonly ConcurrentDictionary<string, byte> _unresolvedStateReasons = new(StringComparer.Ordinal);
 
     /// <summary>P0.4: момент последней успешной реконсиляции — основа доверия к состоянию исполнения.</summary>
     public DateTime LastSuccessfulReconcileUtc { get; private set; }
@@ -55,8 +55,16 @@ public sealed class ReconciliationService : IAsyncDisposable
     /// </summary>
     public void FlagUnresolvedState(string reason)
     {
-        Interlocked.Increment(ref _unresolvedStateIssues);
+        if (string.IsNullOrWhiteSpace(reason)) return;
+        _unresolvedStateReasons[reason] = 0;
         TradeLog.ExecutionStateBlocked(reason);
+    }
+
+    /// <summary>Снять подтверждённое реконсиляцией неизвестное состояние (например terminal OCO разобрана).</summary>
+    public void ResolveUnresolvedState(string reasonPrefix)
+    {
+        foreach (var key in _unresolvedStateReasons.Keys.Where(k => k.StartsWith(reasonPrefix, StringComparison.Ordinal)).ToArray())
+            _unresolvedStateReasons.TryRemove(key, out _);
     }
 
     /// <summary>P0.4: STREAM | POLLING-FALLBACK | UNAVAILABLE | PAPER | DISABLED.</summary>
@@ -70,7 +78,7 @@ public sealed class ReconciliationService : IAsyncDisposable
             _config.PaperTradingMode, _rest.HasApiKeys, _config.UserDataStreamEnabled,
             _ws.IsUserDataStreamConnected, _config.UserDataPollingFallbackEnabled,
             LastSuccessfulReconcileUtc, DateTime.UtcNow, _config.ExecutionStateMaxStalenessSeconds,
-            Volatile.Read(ref _unresolvedStateIssues), out _);
+            _unresolvedStateReasons.Count, out _);
 
     /// <summary>P0.4: причина недоверия к состоянию исполнения (для журнала отказов).</summary>
     public string ExecutionStateBlockReason =>
@@ -78,7 +86,7 @@ public sealed class ReconciliationService : IAsyncDisposable
             _config.PaperTradingMode, _rest.HasApiKeys, _config.UserDataStreamEnabled,
             _ws.IsUserDataStreamConnected, _config.UserDataPollingFallbackEnabled,
             LastSuccessfulReconcileUtc, DateTime.UtcNow, _config.ExecutionStateMaxStalenessSeconds,
-            Volatile.Read(ref _unresolvedStateIssues), out var reason)
+            _unresolvedStateReasons.Count, out var reason)
             ? string.Empty
             : reason;
 
@@ -343,7 +351,13 @@ public sealed class ReconciliationService : IAsyncDisposable
 
         var positionsSnapshot = _positions.GetOpenPositions();
         TradeLog.ReconStart(trigger, positionsSnapshot.Count);
-        Interlocked.Exchange(ref _unresolvedStateIssues, 0);
+        // Пересчитываем только transient recon/e1-причины; sticky-причины (protection-gone,
+        // forced-close-exhausted, oversell) живут до явного подтверждения/разбора.
+        foreach (var key in _unresolvedStateReasons.Keys.Where(k =>
+                     k.StartsWith("recon:", StringComparison.Ordinal) ||
+                     k.StartsWith("e1:", StringComparison.Ordinal) ||
+                     k.StartsWith("execution-intents:", StringComparison.Ordinal)).ToArray())
+            _unresolvedStateReasons.TryRemove(key, out _);
 
         try
         {
@@ -359,13 +373,15 @@ public sealed class ReconciliationService : IAsyncDisposable
                 TradeLog.ReconFinding(finding);
 
             await RemediateAsync(positionsSnapshot, openOrders, openLists, ct, activeEntries);
+            foreach (var pending in _executionQueue.UnresolvedIntents)
+                FlagUnresolvedState($"execution-intents:{pending.Symbol}:{pending.ClientOrderId}");
             if (_e1 != null)
             {
                 await _e1.ReconcileAsync(ct);
                 // Phase 1.5: журнал не догнал биржевые факты — входы запрещены, но закрытие/защита работают.
                 if (_e1.EvidencePendingCount > 0 && _config.EvidenceFailureFreezesEntries)
                 {
-                    Interlocked.Increment(ref _unresolvedStateIssues);
+                    FlagUnresolvedState("e1:evidence-pending");
                     TradeLog.Warn("E1-EVIDENCE-PENDING", null,
                         $"pending={_e1.EvidencePendingCount} failures={_e1.EvidenceFailureCount} — входы заблокированы до догона evidence");
                 }
@@ -373,20 +389,20 @@ public sealed class ReconciliationService : IAsyncDisposable
                 // Защита и закрытие продолжают работать, но новые входы запрещены до разбора.
                 if (_e1.EvidenceDeadLetterCount > 0 && _config.EvidenceFailureFreezesEntries)
                 {
-                    Interlocked.Increment(ref _unresolvedStateIssues);
+                    FlagUnresolvedState("e1:evidence-dead-letter");
                     TradeLog.Error("E1-EVIDENCE-ABANDONED", null,
                         $"dead_letter={_e1.EvidenceDeadLetterCount} abandoned={_e1.EvidenceAbandonedCount} — часть evidence не принята журналом; входы заблокированы, нужен ручной разбор");
                 }
                 if (_e1.EntryEvidenceGapCount > 0 && _config.EvidenceFailureFreezesEntries)
                 {
-                    Interlocked.Increment(ref _unresolvedStateIssues);
+                    FlagUnresolvedState("e1:entry-evidence-gap");
                     TradeLog.Warn("E1-OUTCOME-ESTIMATE", null,
                         $"lifecycles={_e1.EntryEvidenceGapCount} — вход не подтверждён биржевой историей: net R не публикуется, входы заблокированы");
                 }
             }
 
             // P0.4: успех фиксируется только если не осталось неразрешённых состояний.
-            var unresolved = Volatile.Read(ref _unresolvedStateIssues);
+            var unresolved = _unresolvedStateReasons.Count;
             if (unresolved == 0)
                 LastSuccessfulReconcileUtc = DateTime.UtcNow;
             else
@@ -404,7 +420,7 @@ public sealed class ReconciliationService : IAsyncDisposable
         catch (Exception ex)
         {
             // P0.4: неизвестное состояние — freeze entries, а не оптимистичное продолжение.
-            Interlocked.Increment(ref _unresolvedStateIssues);
+            FlagUnresolvedState("recon:failed");
             _metrics.RecordReconciliationFailure();
             TradeLog.ReconFail(trigger, ex.Message, ex);
             TradeLog.ExecutionStateBlocked("reconciliation-failed");
@@ -527,43 +543,71 @@ public sealed class ReconciliationService : IAsyncDisposable
 
         var openListIds = openLists.Select(l => l.OrderListId).ToHashSet();
 
-        // 1. Пропавшая защита: спрашиваем ноги по clientOrderId и применяем исполненный объём.
+        // 1. Пропавшая защита: разбираем current + history identity, а не только текущую ссылку.
+        // После жёсткого рестарта/PROTECTION-GONE current может быть уже очищен старой версией,
+        // но E1ProtectionHistory сохраняет orderListId/clientOrderId ног.
         foreach (var pos in positions)
         {
-            if (pos.Protection is not { IsLive: true } prot) continue;
-            if (openListIds.Contains(prot.OrderListId)) continue;
+            var snapshot = pos.SnapshotProtection();
+            var protections = snapshot.History
+                .Concat(snapshot.Current != null ? new[] { snapshot.Current } : Array.Empty<ProtectiveOrderList>())
+                .Where(p => p.IsLive)
+                .GroupBy(p => p.OrderListId > 0 ? $"id:{p.OrderListId}" : $"client:{p.ListClientOrderId}")
+                .Select(g => g.Last())
+                .ToArray();
 
-            var appliedAny = false;
-            foreach (var (clientId, reason) in new[]
-                     {
-                         (prot.StopClientOrderId, "ExchangeStopLoss"),
-                         (prot.TakeProfitClientOrderId, "ExchangeTakeProfit")
-                     })
+            foreach (var prot in protections)
             {
-                if (string.IsNullOrWhiteSpace(clientId)) continue;
-                try
+                if (openListIds.Contains(prot.OrderListId))
                 {
-                    var order = await _rest.GetOrderAsync(pos.Symbol, clientId, ct);
-                    if (order.ExecutedQuantity > 0)
+                    ResolveUnresolvedState($"protection-gone:{pos.Symbol}:{prot.OrderListId}");
+                    continue;
+                }
+
+                var appliedAny = false;
+                var unknownLegs = 0;
+                var knownTerminalLegs = 0;
+                foreach (var (clientId, orderId, reason) in new[]
+                         {
+                             (prot.StopClientOrderId, prot.StopOrderId, "ExchangeStopLoss"),
+                             (prot.TakeProfitClientOrderId, prot.TakeProfitOrderId, "ExchangeTakeProfit")
+                         })
+                {
+                    if (string.IsNullOrWhiteSpace(clientId) && orderId <= 0) continue;
+                    try
                     {
-                        appliedAny |= await _applyExchangeFill(pos, ToReport(order, reason), reason, ct);
+                        var order = !string.IsNullOrWhiteSpace(clientId)
+                            ? await _rest.GetOrderAsync(pos.Symbol, clientId, ct)
+                            : await _rest.GetOrderAsync(pos.Symbol, orderId, ct);
+                        if (!order.IsActive) knownTerminalLegs++;
+                        if (order.ExecutedQuantity > 0)
+                            appliedAny |= await _applyExchangeFill(pos, ToReport(order, reason), reason, ct);
+                    }
+                    catch (BinanceApiException ex) when (ex.IsUnknownOrderOrList)
+                    {
+                        unknownLegs++;
                     }
                 }
-                catch (BinanceApiException ex) when (ex.IsUnknownOrderOrList)
-                {
-                    // Нога неизвестна бирже — связки нет, филла нет.
-                }
-            }
 
-            // Если филлов нет, связка просто исчезла/отменена — сбрасываем локальную защиту,
-            // чтобы тик-контур поставил новую OCO (или fail-closed закрыл остаток).
-            var live = _positions.GetPositionById(pos.Id);
-            if (live != null && !appliedAny && live.Protection?.OrderListId == prot.OrderListId)
-            {
-                live.SetProtection(null);
-                await _positions.SavePositionsAsync(ct);
-                TradeLog.Warn("RECON-PROTECTION-DROPPED", live.Symbol,
-                    $"OCO#{prot.OrderListId} сброшена локально — будет переставлена контуром сопровождения");
+                var live = _positions.GetPositionById(pos.Id);
+                if (appliedAny)
+                {
+                    ResolveUnresolvedState($"protection-gone:{pos.Symbol}:{prot.OrderListId}");
+                    continue;
+                }
+
+                // Нет филлов: связка отменена/не долетела. Сбрасываем current только если identity совпала.
+                if (live != null && live.Protection?.OrderListId == prot.OrderListId)
+                {
+                    live.SetProtection(null);
+                    await _positions.SavePositionsAsync(ct);
+                    TradeLog.Warn("RECON-PROTECTION-DROPPED", live.Symbol,
+                        $"OCO#{prot.OrderListId} terminal/no-fill подтверждена — будет переставлена контуром сопровождения");
+                }
+                if (unknownLegs == 0 || knownTerminalLegs > 0 || unknownLegs == 2)
+                    ResolveUnresolvedState($"protection-gone:{pos.Symbol}:{prot.OrderListId}");
+                else
+                    FlagUnresolvedState($"protection-gone:{pos.Symbol}:{prot.OrderListId}");
             }
         }
 
@@ -573,6 +617,48 @@ public sealed class ReconciliationService : IAsyncDisposable
         {
             if (ct.IsCancellationRequested) break;
             if (string.IsNullOrWhiteSpace(intent.ClientOrderId) || string.IsNullOrWhiteSpace(intent.Symbol)) continue;
+
+            if (intent.IsUnresolved)
+            {
+                try
+                {
+                    if (intent.Operation is nameof(ExecutionPriority.Protection) or nameof(ExecutionPriority.Trailing))
+                    {
+                        try
+                        {
+                            var list = await _rest.GetOrderListAsync(intent.Symbol, 0, intent.ClientOrderId, ct);
+                            await _executionQueue.MarkRecoveredIntentAsync(intent, accepted: true,
+                                $"orderList status={list.ListOrderStatus}", ct);
+                        }
+                        catch (BinanceApiException ex) when (ex.IsUnknownOrderOrList)
+                        {
+                            await _executionQueue.MarkRecoveredIntentAsync(intent, accepted: false,
+                                "exchange does not know listClientOrderId", ct);
+                        }
+                    }
+                    else
+                    {
+                        try
+                        {
+                            var order = await _rest.GetOrderAsync(intent.Symbol, intent.ClientOrderId, ct);
+                            await _executionQueue.MarkRecoveredIntentAsync(intent, accepted: true,
+                                $"order status={order.Status} filled={order.ExecutedQuantity}", ct);
+                        }
+                        catch (BinanceApiException ex) when (ex.IsUnknownOrderOrList)
+                        {
+                            await _executionQueue.MarkRecoveredIntentAsync(intent, accepted: false,
+                                "exchange does not know origClientOrderId", ct);
+                        }
+                    }
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex)
+                {
+                    FlagUnresolvedState($"execution-intents:{intent.Symbol}:{intent.ClientOrderId}");
+                    TradeLog.Error("RECON-INTENT-RESOLVE-FAIL", intent.Symbol,
+                        $"не удалось подтвердить судьбу намерения {intent.ClientOrderId}", ex);
+                }
+            }
 
             if (intent.Operation is nameof(ExecutionPriority.Entry))
             {
@@ -612,7 +698,7 @@ public sealed class ReconciliationService : IAsyncDisposable
                 catch (BinanceApiException ex) when (ex.IsUnknownOrderOrList) { }
                 catch (Exception ex)
                 {
-                    Interlocked.Increment(ref _unresolvedStateIssues);
+                    FlagUnresolvedState($"recon:adopt-fail:{intent.Symbol}:{intent.ClientOrderId}");
                     TradeLog.Error("RECON-ADOPT-FAIL", intent.Symbol, $"не удалось подхватить позицию по {intent.ClientOrderId}", ex);
                 }
             }
@@ -629,7 +715,7 @@ public sealed class ReconciliationService : IAsyncDisposable
                 catch (BinanceApiException ex) when (ex.IsUnknownOrderOrList) { }
                 catch (Exception ex)
                 {
-                    Interlocked.Increment(ref _unresolvedStateIssues);
+                    FlagUnresolvedState($"recon:close-fail:{intent.Symbol}:{intent.ClientOrderId}");
                     TradeLog.Error("RECON-CLOSE-FAIL", intent.Symbol, $"не удалось применить close-филл {intent.ClientOrderId}", ex);
                 }
             }
@@ -671,7 +757,7 @@ public sealed class ReconciliationService : IAsyncDisposable
                     }
                     if (entryAction is EntryReconciliationAction.IgnoreTerminal or EntryReconciliationAction.ResolveUnresolved)
                     {
-                        if (entryAction == EntryReconciliationAction.ResolveUnresolved) Interlocked.Increment(ref _unresolvedStateIssues);
+                        if (entryAction == EntryReconciliationAction.ResolveUnresolved) FlagUnresolvedState($"recon:entry-unresolved:{order.Symbol}:{order.ClientOrderId}");
                         continue;
                     }
                 }
@@ -726,7 +812,7 @@ public sealed class ReconciliationService : IAsyncDisposable
                 catch (BinanceApiException ex) when (ex.IsUnknownOrderOrList) { }
                 catch (Exception ex)
                 {
-                    Interlocked.Increment(ref _unresolvedStateIssues);
+                    FlagUnresolvedState($"recon:cancel-fail:{order.Symbol}:{order.ClientOrderId}");
                     TradeLog.Error("RECON-CANCEL-FAIL", order.Symbol, $"не удалось снять сиротский ордер {order.ClientOrderId}", ex);
                 }
             }
@@ -754,7 +840,7 @@ public sealed class ReconciliationService : IAsyncDisposable
                 catch (BinanceApiException ex) when (ex.IsUnknownOrderOrList) { }
                 catch (Exception ex)
                 {
-                    Interlocked.Increment(ref _unresolvedStateIssues);
+                    FlagUnresolvedState($"recon:cancel-fail:{list.Symbol}:{list.OrderListId}");
                     TradeLog.Error("RECON-CANCEL-FAIL", list.Symbol, $"не удалось снять сиротскую OCO#{list.OrderListId}", ex);
                 }
             }

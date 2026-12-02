@@ -43,6 +43,7 @@ public sealed class OrderExecutor : IOrderExecutor, IDisposable
     /// <summary>P1.5: метрики post-only-отказов (опционально — старые вызовы совместимы).</summary>
     private readonly MetricsCollector? _metrics;
     private readonly E1Runtime? _e1;
+    private readonly ReconciliationService? _reconciliation;
 
     // P0.5: ожидание филлов идёт через executionReport, а не polling.
     private readonly ConcurrentDictionary<string, ExecutionReport> _latestReports = new(StringComparer.OrdinalIgnoreCase);
@@ -63,7 +64,8 @@ public sealed class OrderExecutor : IOrderExecutor, IDisposable
         IBinanceWebSocketClient ws,
         ILogger<OrderExecutor> logger,
         MetricsCollector? metrics = null,
-        E1Runtime? e1 = null)
+        E1Runtime? e1 = null,
+        ReconciliationService? reconciliation = null)
     {
         _binanceClient = binanceClient ?? throw new ArgumentNullException(nameof(binanceClient));
         _tradingConfig = tradingConfig ?? throw new ArgumentNullException(nameof(tradingConfig));
@@ -72,6 +74,7 @@ public sealed class OrderExecutor : IOrderExecutor, IDisposable
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _metrics = metrics;
         _e1 = e1;
+        _reconciliation = reconciliation;
 
         _ws.OnExecutionReport += OnExecutionReportForFill;
 
@@ -93,16 +96,14 @@ public sealed class OrderExecutor : IOrderExecutor, IDisposable
         {
             try
             {
-                await _binanceClient.CancelOcoAsync(intent.Symbol, 0, intent.ClientOrderId, ct);
-                TradeLog.Warn("RESTART-PROTECTION-CANCELED", intent.Symbol,
-                    $"снята незавершённая связка {intent.ClientOrderId} — защита будет поставлена заново");
+                // Жёсткий рестарт мог оборваться между submit и ответом. Сначала спрашиваем биржу:
+                // живую связку нельзя отменять вслепую, terminal-связку разбираем по ногам в recon.
+                return await _binanceClient.GetOrderListAsync(intent.Symbol, 0, intent.ClientOrderId, ct);
             }
             catch (BinanceApiException ex) when (ex.IsUnknownOrderOrList)
             {
-                // Связки нет: сработала нога или постановка не долетела. Разбор филлов — P0.5.
+                return null;
             }
-
-            return null;
         }
 
         try
@@ -761,12 +762,13 @@ public sealed class OrderExecutor : IOrderExecutor, IDisposable
             // Связки на бирже уже нет: сработала одна из ног (позицию закрыла биржа) либо отменена ранее.
 
             TradeLog.Decision(position.Symbol, "PROTECTION-GONE",
-                $"OCO#{protection.OrderListId} отсутствует — возможное исполнение биржей, нужна реконсиляция (P0.5)");
-            position.SetProtection(null);
+                $"OCO#{protection.OrderListId} отсутствует — возможное исполнение биржей; identity сохранена до terminal recon");
+            // Не очищаем Protection и не forget-им ключ до подтверждения terminal-ног:
+            // иначе после жёсткого рестарта некуда сопоставить уже исполненный SL/TP.
+            protection.ListOrderStatus = "UNKNOWN_NEEDS_RECON";
+            _reconciliation?.FlagUnresolvedState($"protection-gone:{position.Symbol}:{protection.OrderListId}");
             if (_e1 != null) await _e1.RecordProtectionAsync(position, "protection-gone-needs-reconcile", false, ct);
-            await _executionQueue.ForgetKeyAsync(
-                position.Symbol, protection.ListClientOrderId, "OCO на бирже не найдена", ct);
-            return true;
+            return false;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

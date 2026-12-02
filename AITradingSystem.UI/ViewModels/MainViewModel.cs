@@ -116,6 +116,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             Dashboard.UpdateMetrics(_metrics);
             Settings.RefreshBackendInfo();
             UpdateAccountBanner(); // баннер REAL MONEY не должен исчезать на паузе/остановке
+            Trading.UpdateExecutionStatus();
         };
         _dashboardTimer.Start();
     }

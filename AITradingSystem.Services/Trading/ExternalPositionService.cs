@@ -145,15 +145,24 @@ public sealed class ExternalPositionService
             .GroupBy(p => p.Symbol, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.Sum(p => p.Quantity), StringComparer.OrdinalIgnoreCase);
 
-        foreach (var symbol in _config.Symbols.Distinct(StringComparer.OrdinalIgnoreCase))
+        // Inventory-вселенная шире трендовых входов: benchmark BTC/ETH не торгуются движком,
+        // но их ручной спотовый остаток должен детектироваться и подхватываться.
+        var inventorySymbols = _config.Symbols
+            .Concat(_config.BenchmarkSymbols)
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+        foreach (var symbol in inventorySymbols)
         {
             ct.ThrowIfCancellationRequested();
             if (!SymbolNaming.TrySplit(symbol, _config.QuoteAssets, out var baseAsset, out var quoteAsset))
                 continue;
-            if (StableAssets.Contains(baseAsset) || _config.QuoteAssets.Contains(baseAsset, StringComparer.OrdinalIgnoreCase))
+            // BTC/ETH/BNB могут быть quote-активами других пар, но это не запрещает
+            // подхват их собственного спотового остатка (BTCUSDT/ETHUSDT/BNBUSDT).
+            if (StableAssets.Contains(baseAsset))
                 continue;
-            var exclusion = SymbolUniversePolicy.EntryExclusionReason(symbol, _config.VolatileSymbols, _config.StablecoinPairs, _config.BenchmarkSymbols);
-            if (exclusion != null) continue;
+            // External-подхват — это сопровождение уже купленного актива, а не новый трендовый вход.
+            // Benchmark (BTC/ETH) запрещён для engine-entry, но ручной остаток по нему обязан быть видимым.
+            // Исключаем только quote/stablecoin-активы; торговый класс не фильтрует inventory.
+            if (_config.StablecoinPairs.Contains(symbol, StringComparer.OrdinalIgnoreCase)) continue;
 
             if (!balance.Assets.TryGetValue(baseAsset, out var asset) || asset.Total <= 0m)
             {

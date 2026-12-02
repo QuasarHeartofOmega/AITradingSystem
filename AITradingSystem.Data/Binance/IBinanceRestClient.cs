@@ -122,6 +122,12 @@ public interface IBinanceRestClient
     Task<List<ProtectiveOrderList>> GetOpenOrderListsAsync(string? symbol = null, CancellationToken ct = default);
 
     /// <summary>
+    /// Состояние OCO-связки, включая уже завершённой (GET /api/v3/orderList).
+    /// Нужно после рестарта/PROTECTION-GONE: openOrderList не показывает исполненные ноги.
+    /// </summary>
+    Task<ProtectiveOrderList> GetOrderListAsync(string symbol, long orderListId = 0, string? listClientOrderId = null, CancellationToken ct = default);
+
+    /// <summary>
     /// Серверное время биржи в мс (используется для синхронизации подписи).
     /// </summary>
     Task<long> GetServerTimeAsync(CancellationToken ct = default);

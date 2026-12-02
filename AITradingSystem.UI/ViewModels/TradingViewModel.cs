@@ -96,6 +96,13 @@ public partial class TradingViewModel : ObservableObject
 		}
 	}
 
+	public void UpdateExecutionStatus()
+	{
+		ExecutionStatusText = _engine.IsExecutionStateTrusted
+			? "Состояние исполнения достоверно: входы разрешены только после остальных гейтов (данные/риск/сигнал)."
+			: $"Входы заблокированы (recovery/fail-closed): {_engine.ExecutionStateBlockReason}. Защита/закрытие продолжают работать; см. RECON-*/EXEC-INTENT-*/E1-* в логе.";
+	}
+
 	public void AddSignal(TradingSignal signal)
 	{
 		LastSignalText = $"[{signal.Timestamp:HH:mm:ss}] {signal.Symbol}: {signal.Action} (Conf: {signal.Confidence:P0})\nReason: {signal.Reasoning}";

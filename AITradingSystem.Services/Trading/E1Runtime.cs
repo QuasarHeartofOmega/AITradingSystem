@@ -963,7 +963,10 @@ public sealed class E1Runtime
     {
         var entryQty = entry.Sum(f => f.Quantity);
         var exitFeesKnown = exit.All(f => f.FeeValuation != FeeValuation.Unvalued);
-        TrackEntryEvidence(current.LifecycleId, true);
+        // Freeze входов нужен только пока lifecycle ещё жив/исполнение неизвестно.
+        // Закрытый historical outcome без entry-evidence остаётся Unresolved для статистики,
+        // но не должен навсегда блокировать новые входы после рестарта.
+        TrackEntryEvidence(current.LifecycleId, _positions.GetPositionById(current.LifecycleId) != null);
         TradeLog.Warn("E1-OUTCOME-ENTRY-EVIDENCE", current.Symbol,
             $"lifecycle={current.LifecycleId} entry_qty={LogOptions.N(entryQty)} exit_qty={LogOptions.N(exitQty)} dust={LogOptions.N(dust)} " +
             $"reason={reason} — терминальный выход записан как unresolved: вход не подтверждён биржевой историей");
