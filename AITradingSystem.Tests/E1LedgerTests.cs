@@ -221,4 +221,137 @@ public sealed class E1LedgerTests : IDisposable
             RealizedGrossQuote = 9m, RealizedNetQuote = 8.7m, RealizedNetR = 1.74m };
         await Assert.ThrowsAsync<LedgerConflictException>(() => ledger.RecordOutcomeAsync(missingDust));
     }
+
+    // Blocker 9 (шаг 17): операторское разрешение/архивация терминального unresolved lifecycle.
+    // Тесты добавлены, но не запускались (сборки/тесты в этом шаге запрещены).
+
+    private static OutcomeLedgerRecord UnresolvedIncomplete() => ClosedOutcome() with
+    {
+        Status = OutcomeStatus.Unresolved, EntryEvidenceIncomplete = true,
+        UnresolvedReason = "entry-evidence-incomplete",
+        RealizedFeesQuote = null, RealizedNetQuote = null, RealizedNetR = null
+    };
+
+    private static async Task<JsonE1Ledger> LedgerWithUnresolvedAsync(string root)
+    {
+        var ledger = new JsonE1Ledger(root, "Demo", "account-hash", LedgerSource.Demo);
+        await ledger.RecordDecisionAsync(Decision());
+        await ledger.RecordFillAsync(Fill("fill-entry", FillRole.Entry, 1m, 0.1m));
+        await ledger.RecordFillAsync(Fill("fill-exit", FillRole.Exit, 1m, 0.2m));
+        await ledger.RecordOutcomeAsync(UnresolvedIncomplete());
+        return ledger;
+    }
+
+    [Fact]
+    public async Task Operator_Archive_Requires_Note()
+    {
+        var ledger = await LedgerWithUnresolvedAsync(_root);
+        var noNote = UnresolvedIncomplete() with
+        {
+            OperatorResolution = "unresolved-archive", OperatorResolvedAtUtc = Now
+        };
+        await Assert.ThrowsAsync<LedgerConflictException>(() => ledger.RecordOutcomeAsync(noNote));
+    }
+
+    [Fact]
+    public async Task Operator_Manual_Entry_Requires_Positive_Price()
+    {
+        var ledger = await LedgerWithUnresolvedAsync(_root);
+        foreach (var price in new decimal?[] { null, 0m, -1m })
+        {
+            var bad = UnresolvedIncomplete() with
+            {
+                OperatorResolution = "manual-entry", OperatorResolvedAtUtc = Now, ManualEntryPrice = price
+            };
+            await Assert.ThrowsAsync<LedgerConflictException>(() => ledger.RecordOutcomeAsync(bad));
+        }
+    }
+
+    [Fact]
+    public async Task Operator_Resolution_Requires_Unresolved_Incomplete_Outcome()
+    {
+        var ledger = await LedgerWithUnresolvedAsync(_root);
+        // Поверх validated Closed — нельзя: операторское решение не подменяет биржевую evidence.
+        var closed = ClosedOutcome() with
+        {
+            OperatorResolution = "unresolved-archive", OperatorResolvedAtUtc = Now, OperatorNote = "legacy"
+        };
+        await Assert.ThrowsAsync<LedgerConflictException>(() => ledger.RecordOutcomeAsync(closed));
+
+        // Unresolved без EntryEvidenceIncomplete (обычный незакрытый outcome) — тоже нельзя.
+        var plainUnresolved = ClosedOutcome() with
+        {
+            Status = OutcomeStatus.Unresolved, UnresolvedReason = "history unavailable",
+            RealizedFeesQuote = null, RealizedNetQuote = null, RealizedNetR = null,
+            OperatorResolution = "unresolved-archive", OperatorResolvedAtUtc = Now, OperatorNote = "legacy"
+        };
+        await Assert.ThrowsAsync<LedgerConflictException>(() => ledger.RecordOutcomeAsync(plainUnresolved));
+    }
+
+    [Fact]
+    public async Task Operator_Resolution_Requires_Utc_Timestamp_And_Known_Kind()
+    {
+        var ledger = await LedgerWithUnresolvedAsync(_root);
+        var unspecified = UnresolvedIncomplete() with
+        {
+            OperatorResolution = "unresolved-archive", OperatorNote = "legacy",
+            OperatorResolvedAtUtc = new DateTime(2026, 12, 6, 0, 0, 0) // Kind=Unspecified
+        };
+        await Assert.ThrowsAsync<LedgerConflictException>(() => ledger.RecordOutcomeAsync(unspecified));
+
+        var unknown = UnresolvedIncomplete() with
+        {
+            OperatorResolution = "whatever", OperatorResolvedAtUtc = Now, OperatorNote = "legacy"
+        };
+        await Assert.ThrowsAsync<LedgerConflictException>(() => ledger.RecordOutcomeAsync(unknown));
+    }
+
+    [Fact]
+    public async Task Operator_Archive_Persists_And_Leaves_Active_Unresolved()
+    {
+        var ledger = await LedgerWithUnresolvedAsync(_root);
+        Assert.True(Assert.Single(await ledger.LoadOutcomesAsync()).IsActiveUnresolved);
+
+        var archived = UnresolvedIncomplete() with
+        {
+            OperatorResolution = "unresolved-archive", OperatorResolvedAtUtc = Now,
+            OperatorNote = "legacy BNB: вход старше 72-ч lookback myTrades, история недоступна",
+            UnresolvedReason = "entry-evidence-incomplete;operator-archived"
+        };
+        Assert.True(await ledger.RecordOutcomeAsync(archived));
+
+        // Restart: решение переживает рестарт, запись остаётся в ledger, но не активное предупреждение.
+        var restarted = NewLedger();
+        var record = Assert.Single(await restarted.LoadOutcomesAsync());
+        Assert.True(record.IsArchived);
+        Assert.True(record.IsOperatorResolved);
+        Assert.False(record.IsActiveUnresolved);
+        Assert.Equal(OutcomeStatus.Unresolved, record.Status);
+        Assert.False(record.IsStatisticallyUsable);
+    }
+
+    [Fact]
+    public async Task Operator_Manual_Entry_Persists_With_Price()
+    {
+        var ledger = await LedgerWithUnresolvedAsync(_root);
+        var resolved = UnresolvedIncomplete() with
+        {
+            OperatorResolution = "manual-entry", OperatorResolvedAtUtc = Now,
+            ManualEntryPrice = 105m, EntryBasis = "manual", AverageEntryPrice = 105m,
+            OperatorNote = "цена входа по биржевой выписке оператора",
+            UnresolvedReason = "entry-evidence-incomplete;operator-manual-entry"
+        };
+        Assert.True(await ledger.RecordOutcomeAsync(resolved));
+
+        var restarted = NewLedger();
+        var record = Assert.Single(await restarted.LoadOutcomesAsync());
+        Assert.True(record.IsOperatorResolved);
+        Assert.False(record.IsArchived);
+        Assert.False(record.IsActiveUnresolved);
+        Assert.Equal(105m, record.ManualEntryPrice);
+        Assert.Equal("manual", record.EntryBasis);
+        // Операторская цена — не биржевая evidence: статистически непригодна, net R не публикуется.
+        Assert.False(record.IsStatisticallyUsable);
+        Assert.Null(record.RealizedNetR);
+    }
 }

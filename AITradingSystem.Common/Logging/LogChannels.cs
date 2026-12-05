@@ -801,6 +801,29 @@ public static class TradeLog
     }
 
     /// <summary>
+    /// Phase 1.3 (шаг 17): REST-проба причины kline-молчания — факты вместо гипотез.
+    /// verdict: quiet-no-trades (REST-свеча совпадает с локальной, сделок с последнего kline-тика
+    /// не было — легитимное молчание тихой пары), stream-dead (REST впереди WS — стрим мёртв),
+    /// probe-failed (причина не подтверждена, fail-closed в обычное восстановление).
+    /// Dedup по структурному вердикту: возрасты меняются каждую пробу и не делают её «новым событием».
+    /// </summary>
+    public static void DataKlineProbe(string symbol, string verdict, double klineAgeSeconds, double? bookAgeSeconds,
+        double? lastTradeAgeSeconds, bool restCandleNewer, string detail)
+    {
+        var key = "data-kline-probe:" + symbol;
+        var payload = $"{verdict}|{restCandleNewer}";
+        if (!LogGate.Pass(key, payload, out var repeats)) return;
+
+        var level = verdict == "quiet-no-trades" ? LogEventLevel.Information : LogEventLevel.Warning;
+        Ch.Write(level,
+            "DATA-KLINE-PROBE symbol={Symbol} verdict={Verdict} kline_age_s={KlineAge} book_age_s={BookAge} last_trade_age_s={TradeAge} rest_candle_newer={RestNewer}{Repeats} — {Detail}",
+            symbol, verdict, LogOptions.N(klineAgeSeconds, "F0"),
+            bookAgeSeconds.HasValue ? LogOptions.N(bookAgeSeconds.Value, "F0") : "n/a",
+            lastTradeAgeSeconds.HasValue ? LogOptions.N(lastTradeAgeSeconds.Value, "F0") : "n/a",
+            restCandleNewer, ExchangeLog.Repeats(repeats), detail);
+    }
+
+    /// <summary>
     /// P0.3a: per-stream диагностика молчащего символа — kline и стакан раздельно.
     /// Фиксирует факты (сколько сообщений принято, возраст последнего, подтверждена ли подписка),
     /// чтобы причину молчания не приходилось угадывать и чтобы один молчащий символ не объяснялся

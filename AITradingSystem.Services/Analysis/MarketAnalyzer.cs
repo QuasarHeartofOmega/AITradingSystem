@@ -50,6 +50,12 @@ public sealed class MarketAnalyzer
         public string? ParkReason;
         public double IsolationQuarantinedSeconds;
 
+        // Phase 1.3 (шаг 17): REST-проба подтвердила «сделок не было» — kline легитимно молчит.
+        // QuietUntil — grace-дедлайн текущего вердикта; HardCap — потолок суммарного молчания,
+        // старше которого даже тихая пара снова stale (delisted/мёртвый инструмент).
+        public DateTime KlineQuietUntilUtc;
+        public DateTime KlineQuietHardCapUtc;
+
         public SymbolState(string symbol)
         {
             Calculator = new IndicatorCalculator(symbol);
@@ -93,7 +99,13 @@ public sealed class MarketAnalyzer
     private void NoteStreamMessageLocked(SymbolState state, DateTime receivedAtUtc, bool isKline)
     {
         if (isKline)
+        {
             state.LastKlineUtc = receivedAtUtc;
+            // Phase 1.3: реальный kline-тик снимает quiet-вердикт — сделки снова идут,
+            // свежесть опять определяется обычным возрастом тика.
+            state.KlineQuietUntilUtc = default;
+            state.KlineQuietHardCapUtc = default;
+        }
         else
             state.LastOrderBookUtc = receivedAtUtc;
 
@@ -184,6 +196,79 @@ public sealed class MarketAnalyzer
         lock (state.Gate)
         {
             return state.ResubscribeAttempts;
+        }
+    }
+
+    /// <summary>
+    /// Phase 1.3 (шаг 17): возраст последнего kline/стакана для REST-пробы молчания.
+    /// null — сообщений этого типа ещё не было (проба неприменима: no-kline/no-book — не quiet).
+    /// </summary>
+    public (double? KlineAgeSeconds, double? BookAgeSeconds) GetStreamAges(string symbol, DateTime nowUtc)
+    {
+        var state = GetState(symbol);
+        lock (state.Gate)
+        {
+            return (
+                state.LastKlineUtc == default ? null : Math.Max(0d, (nowUtc - state.LastKlineUtc).TotalSeconds),
+                state.LastOrderBookUtc == default ? null : Math.Max(0d, (nowUtc - state.LastOrderBookUtc).TotalSeconds));
+        }
+    }
+
+    /// <summary>Phase 1.3: quiet-вердикт REST-пробы сейчас действует и потолок молчания не превышен.</summary>
+    public bool IsKlineQuietVerified(string symbol, DateTime nowUtc)
+    {
+        var state = GetState(symbol);
+        lock (state.Gate)
+        {
+            return state.KlineQuietUntilUtc != default
+                && nowUtc < state.KlineQuietUntilUtc
+                && nowUtc < state.KlineQuietHardCapUtc;
+        }
+    }
+
+    /// <summary>
+    /// Phase 1.3 (шаг 17): вердикт REST-пробы quiet-no-trades — последняя REST-свеча совпадает
+    /// с локальной и сделок с последнего kline-тика не было. Kline легитимно молчит: тихая пара
+    /// не должна доходить до resubscribe/reconnect/quarantine/park.
+    /// Живой стакан завершает live-подтверждение и снимает карантин (kline без сделок не тикает),
+    /// серия карантинов обнуляется. Вход НЕ разрешается самим вердиктом: его по-прежнему определяет
+    /// IsDataFresh (свежий стакан + потолок молчания + остальные гейты). Изоляцию (park) вердикт
+    /// не снимает — она терминальна и лечится только командой оператора.
+    /// </summary>
+    public void MarkKlineQuietVerified(string symbol, DateTime nowUtc, TimeSpan grace, TimeSpan maxSilence)
+    {
+        var state = GetState(symbol);
+        lock (state.Gate)
+        {
+            if (state.Parked || state.LastKlineUtc == default)
+                return;
+
+            state.KlineQuietUntilUtc = nowUtc + grace;
+            state.KlineQuietHardCapUtc = state.LastKlineUtc + maxSilence;
+
+            // Live-подтверждение: стакан наблюдался после начала ожидания, kline молчит легитимно.
+            if (state.LiveTickPending
+                && state.LastOrderBookUtc != default && state.LastOrderBookUtc >= state.LiveWaitStartedUtc)
+            {
+                state.LiveTickPending = false;
+                state.LiveConfirmationUnreported = true;
+                state.LastTimeToLiveSeconds = Math.Max(0d, (state.LastOrderBookUtc - state.LiveWaitStartedUtc).TotalSeconds);
+                state.ResubscribeAttempts = 0;
+                state.QuarantineStreak = 0;
+            }
+
+            // Карантин, поставленный за молчание kline, снимается тем же фактом: стрим жив (стакан),
+            // молчание подтверждено REST-пробой как отсутствие сделок.
+            if (state.QuarantinedUntilUtc != default
+                && state.LastOrderBookUtc != default && state.LastOrderBookUtc > state.QuarantinedSinceUtc)
+            {
+                state.LastQuarantineServedSeconds = Math.Max(0d, (nowUtc - state.QuarantinedSinceUtc).TotalSeconds);
+                state.QuarantinedUntilUtc = default;
+                state.QuarantineLiftUnreported = true;
+                state.QuarantineLiftReason = "quiet-no-trades";
+                state.QuarantineReason = null;
+                state.QuarantineStreak = 0;
+            }
         }
     }
 
@@ -639,8 +724,20 @@ public sealed class MarketAnalyzer
 
             if (nowUtc - state.LastKlineUtc > maxAge)
             {
-                reason = "stale-kline";
-                return false;
+                // Phase 1.3 (шаг 17): политика свежести учитывает ожидаемую частоту обновлений:
+                // 15m-свеча неликвидной пары не обновляется без сделок. REST-проба подтвердила
+                // «сделок не было» (quiet), стакан жив и молчание в пределах жёсткого потолка —
+                // это не stale. Старше потолка даже тихая пара снова stale-kline (обычная эскалация).
+                var quietVerified = state.KlineQuietUntilUtc != default
+                    && nowUtc < state.KlineQuietUntilUtc
+                    && nowUtc < state.KlineQuietHardCapUtc
+                    && state.LastOrderBookUtc != default
+                    && nowUtc - state.LastOrderBookUtc <= maxAge;
+                if (!quietVerified)
+                {
+                    reason = "stale-kline";
+                    return false;
+                }
             }
 
             if (state.LastOrderBookUtc == default)

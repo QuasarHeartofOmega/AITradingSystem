@@ -526,6 +526,30 @@ public sealed class TradingConfig
     /// </summary>
     public int ModelWarmupGraceSeconds { get; set; } = 240;
 
+    /// <summary>
+    /// Phase 1.3 (шаг 17): REST-проба причины kline-молчания. Когда kline молчит, а стакан свежий,
+    /// движок сравнивает последнюю REST-свечу (open/close/volume) с локальной и время последней
+    /// agg-сделки: «сделок не было — свеча легитимно не обновляется» (quiet-no-trades) против
+    /// «REST впереди WS — стрим мёртв» (stream-dead). Вердикт quiet включает quiet-grace свежести
+    /// kline: тихие, но живые пары не доходят до quarantine/park. Политика версионируется конфигом.
+    /// </summary>
+    public bool KlineQuietProbeEnabled { get; set; } = true;
+
+    /// <summary>Phase 1.3: минимальный интервал между REST-пробами одного символа, секунд (cooldown + single-flight).</summary>
+    public int KlineQuietProbeCooldownSeconds { get; set; } = 120;
+
+    /// <summary>
+    /// Phase 1.3: сколько секунд вердикт quiet-no-trades подавляет stale-kline, секунд.
+    /// Должен быть больше cooldown, чтобы тихая пара не попадала в recovery между пробами.
+    /// </summary>
+    public int KlineQuietGraceSeconds { get; set; } = 300;
+
+    /// <summary>
+    /// Phase 1.3: жёсткий потолок суммарного молчания kline, секунд. Даже подтверждённо тихая пара
+    /// старше потолка снова stale-kline и идёт в обычную эскалацию (delisted/мёртвый инструмент).
+    /// </summary>
+    public int KlineQuietMaxSilenceSeconds { get; set; } = 3600;
+
     /// <summary>Максимум одновременно открытых позиций.</summary>
     public int MaxOpenPositions { get; set; } = 3;
 
@@ -715,6 +739,21 @@ public sealed class TradingConfig
 
         if (ModelWarmupGraceSeconds < 0 || ModelWarmupGraceSeconds > 3600)
             throw new InvalidOperationException("ModelWarmupGraceSeconds должен быть в диапазоне [0; 3600].");
+
+        if (KlineQuietProbeCooldownSeconds < 10 || KlineQuietProbeCooldownSeconds > 3600)
+            throw new InvalidOperationException("KlineQuietProbeCooldownSeconds должен быть в диапазоне [10; 3600].");
+
+        if (KlineQuietGraceSeconds < 30 || KlineQuietGraceSeconds > 86_400)
+            throw new InvalidOperationException("KlineQuietGraceSeconds должен быть в диапазоне [30; 86400].");
+
+        if (KlineQuietMaxSilenceSeconds < 60 || KlineQuietMaxSilenceSeconds > 604_800)
+            throw new InvalidOperationException("KlineQuietMaxSilenceSeconds должен быть в диапазоне [60; 604800].");
+
+        if (KlineQuietProbeEnabled && KlineQuietGraceSeconds <= KlineQuietProbeCooldownSeconds)
+            throw new InvalidOperationException("KlineQuietGraceSeconds должен быть больше KlineQuietProbeCooldownSeconds: иначе тихая пара попадает в recovery между пробами.");
+
+        if (KlineQuietProbeEnabled && KlineQuietMaxSilenceSeconds <= KlineQuietGraceSeconds)
+            throw new InvalidOperationException("KlineQuietMaxSilenceSeconds должен быть больше KlineQuietGraceSeconds.");
 
         if (MaxOpenPositions < 1 || MaxOpenPositions > 32)
             throw new InvalidOperationException("MaxOpenPositions должен быть в диапазоне [1; 32].");

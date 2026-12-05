@@ -56,12 +56,22 @@ EVENT_CLASSES = {
     "decisions": ["PRE-SCORE", "ENGINE-SIGNAL", "OUTCOME"],
     "execution": ["ORDER", "FILL", "PROTECTION", "OCO", "CLOSE-TRIGGER"],
     "reconciliation": ["RECON-START", "RECON-SUMMARY", "RECON-FAIL", "EXECUTION-STATE-BLOCKED"],
-    "market_data": ["DATA-STALE", "DATA-STREAM-DIAG", "DATA-QUARANTINE", "DATA-SYMBOL-PARKED", "WS-DOWN", "WS-UP"],
+    "market_data": ["DATA-STALE", "DATA-STREAM-DIAG", "DATA-QUARANTINE", "DATA-SYMBOL-PARKED",
+                    "DATA-KLINE-PROBE", "WS-DOWN", "WS-UP"],
     "external": ["EXTERNAL-POSITION-DETECTED", "EXTERNAL-DUST", "EXTERNAL-ADOPT", "EXTERNAL-RELEASE"],
-    "evidence": ["E1-EVIDENCE-DEFERRED", "E1-EVIDENCE-REPLAYED", "E1-EVIDENCE-ABANDONED"],
-    "liveness": ["RESOURCE-HEARTBEAT", "LOOP-HEARTBEAT-MISSING", "LOOP-STALL", "LOOP-PHASE-TIMEOUT", "MEMORY-GROWTH"],
+    "evidence": ["E1-EVIDENCE-DEFERRED", "E1-EVIDENCE-REPLAYED", "E1-EVIDENCE-ABANDONED",
+                 "E1-OUTCOME-ENTRY-EVIDENCE", "E1-OPERATOR-RESOLVED", "E1-OPERATOR-ARCHIVED"],
+    "liveness": ["RESOURCE-HEARTBEAT", "LOOP-HEARTBEAT-MISSING", "LOOP-STALL", "LOOP-PHASE-TIMEOUT",
+                 "MEMORY-GROWTH", "MEMORY-BASELINE-RESET", "MODEL-LOAD", "TIME-SYNC-RETRY", "TIME-SYNC-RESYNC"],
+    "news": ["NEWS-POLL", "NEWS-LIVENESS", "NEWS-FAILURE"],
     "ai": ["AI-INFERENCE", "AI-SIGNAL", "AI-EXHAUSTED", "AI-PARSE-FAIL", "LLM-VETO"],
 }
+
+# Blocker 9: критерий soak проверяет ОБА счётчика — unresolved и e1_unresolved.
+RECON_SUMMARY_RE = re.compile(
+    r"RECON-SUMMARY\s+positions=(\d+)\s+orphan_oco=(\d+)\s+orphan_orders=(\d+)\s+external_orders=(\d+)"
+    r"\s+protection_missing=(\d+)\s+unresolved=(\d+)(?:\s+e1_unresolved=(\d+))?\s+entries_allowed=(\w+)"
+)
 
 
 def mask(text: str) -> str:
@@ -93,6 +103,8 @@ def collect(runtime: Path, since: datetime | None, do_mask: bool):
     classes: Counter[str] = Counter()
     window: dict[str, str | None] = {"first": None, "last": None}
     per_channel: dict[str, dict[str, int]] = {}
+    recon_last: dict | None = None
+    e1_active_unresolved: dict[str, int] = {}
 
     logs_dir = runtime / "logs"
     for pattern in LOG_GLOBS:
@@ -123,6 +135,19 @@ def collect(runtime: Path, since: datetime | None, do_mask: bool):
                         if any(code.startswith(prefix) for prefix in prefixes):
                             classes[name] += 1
 
+                recon = RECON_SUMMARY_RE.search(line)
+                if recon:
+                    recon_last = {
+                        "positions": int(recon.group(1)),
+                        "orphan_oco": int(recon.group(2)),
+                        "orphan_orders": int(recon.group(3)),
+                        "external_orders": int(recon.group(4)),
+                        "protection_missing": int(recon.group(5)),
+                        "unresolved": int(recon.group(6)),
+                        "e1_unresolved": int(recon.group(7)) if recon.group(7) is not None else None,
+                        "entries_allowed": recon.group(8).lower() == "true",
+                    }
+
                 kept.append(mask(line) if do_mask else line)
 
             data = ("\n".join(kept) + "\n").encode("utf-8")
@@ -138,6 +163,21 @@ def collect(runtime: Path, since: datetime | None, do_mask: bool):
             ledger_rows[str(path.relative_to(runtime)).replace("\\", "/")] = len(rows)
             payloads.append((f"data/ledger/{path.relative_to(data_dir / 'ledger').as_posix()}",
                              (mask(text) if do_mask else text).encode("utf-8")))
+
+            # Blocker 9: активные unresolved lifecycle прямо из outcomes.jsonl —
+            # status=unresolved без операторского разрешения (manual-entry/unresolved-archive).
+            if path.name == "outcomes.jsonl":
+                active = 0
+                for row in rows:
+                    try:
+                        envelope = json.loads(row)
+                    except json.JSONDecodeError:
+                        continue
+                    # JSONL — конверт {id, payload_hash, record}; запись внутри record.
+                    record = envelope.get("record", envelope)
+                    if record.get("status") == "unresolved" and not record.get("operator_resolution"):
+                        active += 1
+                e1_active_unresolved[str(path.relative_to(runtime)).replace("\\", "/")] = active
 
     for path in sorted((data_dir / "state").glob("*.json")):
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -165,6 +205,8 @@ def collect(runtime: Path, since: datetime | None, do_mask: bool):
         "event_counts_raw_lines": dict(events.most_common()),
         "event_classes": dict(classes),
         "e1_ledger_rows": ledger_rows,
+        "recon_last": recon_last,
+        "e1_active_unresolved_by_file": e1_active_unresolved,
         "warnings": [],
     }
 
@@ -176,6 +218,21 @@ def collect(runtime: Path, since: datetime | None, do_mask: bool):
         manifest["warnings"].append("нет RUN-HEADER: прогон не атрибутирован (build/config hash)")
     if not any("RESOURCE-HEARTBEAT" in code for code in events):
         manifest["warnings"].append("нет RESOURCE-HEARTBEAT: тренд памяти/latency не подтверждён")
+
+    # Blocker 9: критерий soak — unresolved=0 И e1_unresolved=0 (оба счётчика RECON-SUMMARY).
+    if recon_last is None:
+        manifest["warnings"].append("нет RECON-SUMMARY: критерий unresolved/e1_unresolved не проверен")
+    elif recon_last["e1_unresolved"] is None:
+        manifest["warnings"].append("RECON-SUMMARY без e1_unresolved: сборка до Blocker 9 — критерий soak не проверен")
+    elif recon_last["e1_unresolved"] > 0:
+        manifest["warnings"].append(
+            f"критерий soak: e1_unresolved={recon_last['e1_unresolved']} != 0 — незамкнутые E1 lifecycle "
+            "(разбор: manual-entry или архивация во вкладке «Торговля»)")
+    active_total = sum(e1_active_unresolved.values())
+    if active_total > 0:
+        manifest["warnings"].append(
+            f"outcomes.jsonl: активных unresolved lifecycle {active_total} (без операторского разрешения) — "
+            "e1_unresolved должен быть разобран до приёмки soak")
 
     return payloads, manifest
 
@@ -204,6 +261,7 @@ def main() -> int:
     print(f"архив: {out}  файлов: {len(payloads) + 1}")
     print(f"окно логов: {manifest['log_window']['first']} .. {manifest['log_window']['last']}")
     print(f"E1 строки: {manifest['e1_ledger_rows']}")
+    print(f"RECON-SUMMARY (последний): {manifest['recon_last']}")
     for warning in manifest["warnings"]:
         print(f"ВНИМАНИЕ: {warning}")
     return 0

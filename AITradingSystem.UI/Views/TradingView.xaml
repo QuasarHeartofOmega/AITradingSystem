@@ -59,6 +59,33 @@
                 </DataTemplate></DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn>
             </DataGrid.Columns>
         </DataGrid>
+        <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+            <TextBlock Text="Незамкнутые E1 lifecycle (Blocker 9)" FontSize="18" FontWeight="Bold"/>
+            <Button Content="Обновить" Margin="12,0,0,0" ToolTip="Blocker 9: перечитать активные unresolved lifecycle (e1_unresolved)"
+                    Command="{Binding ReloadUnresolvedCommand}"/>
+        </StackPanel>
+        <TextBlock Text="{Binding UnresolvedStatusText}" Foreground="#FFC107" TextWrapping="Wrap" Margin="0,0,0,8"/>
+        <DataGrid ItemsSource="{Binding UnresolvedOutcomes}" AutoGenerateColumns="False" IsReadOnly="False" MaxHeight="200" Margin="0,0,0,15">
+            <DataGrid.Columns>
+                <DataGridTextColumn Header="Символ" Binding="{Binding Symbol}" Width="100" IsReadOnly="True"/>
+                <DataGridTextColumn Header="Lifecycle" Binding="{Binding ShortLifecycle}" Width="130" IsReadOnly="True"/>
+                <DataGridTextColumn Header="Вход (учёт)" Binding="{Binding EntryQuantity, StringFormat={}{0:0.########}}" Width="110" IsReadOnly="True"/>
+                <DataGridTextColumn Header="Выход" Binding="{Binding ExitQuantity, StringFormat={}{0:0.########}}" Width="110" IsReadOnly="True"/>
+                <DataGridTextColumn Header="Dust" Binding="{Binding DustQuantity, StringFormat={}{0:0.########}}" Width="110" IsReadOnly="True"/>
+                <DataGridTextColumn Header="Причина выхода" Binding="{Binding ExitReason}" Width="130" IsReadOnly="True"/>
+                <DataGridTextColumn Header="Выход UTC" Binding="{Binding ExitTimeUtc, StringFormat={}{0:yyyy-MM-dd HH:mm:ss}}" Width="150" IsReadOnly="True"/>
+                <DataGridTextColumn Header="Ручной вход" Binding="{Binding ManualEntryPrice, UpdateSourceTrigger=PropertyChanged}" Width="110"/>
+                <DataGridTextColumn Header="Заметка оператора" Binding="{Binding OperatorNote, UpdateSourceTrigger=PropertyChanged}" Width="220"/>
+                <DataGridTemplateColumn Header="Действие" Width="240"><DataGridTemplateColumn.CellTemplate><DataTemplate>
+                    <StackPanel Orientation="Horizontal">
+                        <Button Content="Разобрать (manual)" Margin="0,0,6,0" ToolTip="Blocker 9: ручная цена входа — outcome как операторская оценка, не validated net R"
+                                Command="{Binding DataContext.ResolveUnresolvedManualCommand, RelativeSource={RelativeSource AncestorType=UserControl}}" CommandParameter="{Binding}"/>
+                        <Button Content="Архив" ToolTip="Blocker 9: явная архивация с заметкой — запись остаётся в ledger, исключается из e1_unresolved и статистики"
+                                Command="{Binding DataContext.ArchiveUnresolvedCommand, RelativeSource={RelativeSource AncestorType=UserControl}}" CommandParameter="{Binding}"/>
+                    </StackPanel>
+                </DataTemplate></DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn>
+            </DataGrid.Columns>
+        </DataGrid>
         <TextBlock Text="External / ручные позиции (Phase 1.7)" FontSize="18" FontWeight="Bold" Margin="0,0,0,6"/>        <TextBlock Text="{Binding ExternalStatusText}" Foreground="#FFC107" TextWrapping="Wrap" Margin="0,0,0,8"/>
         <DataGrid ItemsSource="{Binding ExternalCandidates}" AutoGenerateColumns="False" IsReadOnly="False" MaxHeight="220" Margin="0,0,0,15">
             <DataGrid.Columns>

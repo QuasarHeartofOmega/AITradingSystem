@@ -66,6 +66,9 @@ public sealed class TradingEngine : IAsyncDisposable
 
     /// <summary>P1.4: символы, ожидающие REST-дозагрузки истории и повторного прогрева.</summary>
     private readonly ConcurrentDictionary<string, byte> _pendingMarketDataRecovery = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Phase 1.3 (шаг 17): REST-проба kline-молчания — cooldown и single-flight по символу.</summary>
+    private readonly ConcurrentDictionary<string, DateTime> _nextKlineProbeUtc = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _klineProbeInFlight = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTime> _nextMarketDataRecoveryAttemptUtc = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _marketDataRecoveryLock = new(1, 1);
     /// <summary>P0.3: причина ухода символа в восстановление и момент начала ожидания живого WS-тика.</summary>
@@ -3053,6 +3056,16 @@ public sealed class TradingEngine : IAsyncDisposable
 
             if (reason is "stale-book" or "stale-kline" or "no-kline" or "warmup-incomplete" or "candle-gap" or "recovery-required")
             {
+                // Phase 1.3 (шаг 17): kline молчит при живом стакане — сначала REST-проба причины
+                // («сделок не было» против «стрим мёртв»), а не resubscribe/reconnect. Тихая пара
+                // не входит в recovery-цикл; между пробами (cooldown) эскалация тоже не запускается.
+                if (reason == "stale-kline" && _config.Trading.KlineQuietProbeEnabled)
+                {
+                    var probe = await TryProbeQuietKlineAsync(symbol, now, maxAge, ct);
+                    if (probe is "quiet-no-trades" or "pending")
+                        continue;
+                }
+
                 TradeLog.DataStale(symbol, reason, maxAge.TotalSeconds);
                 EnqueueMarketDataRecovery(symbol, reason);
             }
@@ -3097,6 +3110,103 @@ public sealed class TradingEngine : IAsyncDisposable
         _pendingMarketDataRecovery.TryRemove(symbol, out _);
         _nextMarketDataRecoveryAttemptUtc.TryRemove(symbol, out _);
         _marketDataRecoveryReason.TryRemove(symbol, out _);
+    }
+
+    /// <summary>
+    /// Phase 1.3 (шаг 17): REST-проба причины kline-молчания при живом стакане.
+    /// Возвращает: "quiet-no-trades" — молчание легитимно (quiet-grace включён, recovery не нужен);
+    /// "pending" — проба в полёте/cooldown, эскалацию пока не запускать; "stream-dead"/"probe-failed" —
+    /// обычная эскалация (fail-closed); null — проба неприменима (стакан тоже молчит, kline-тиков
+    /// ещё не было или молчание старше жёсткого потолка) — обычная эскалация.
+    /// </summary>
+    private async Task<string?> TryProbeQuietKlineAsync(string symbol, DateTime nowUtc, TimeSpan maxAge, CancellationToken ct)
+    {
+        var cfg = _config.Trading;
+        var (klineAge, bookAge) = _marketAnalyzer.GetStreamAges(symbol, nowUtc);
+
+        // Проба осмысленна только когда стакан жив: иначе молчат оба стрима — обычный recovery.
+        // no-kline (тиков ещё не было) — не quiet; старше потолка молчания — эскалация даже для тихой пары.
+        if (klineAge is null || bookAge is null || bookAge.Value > maxAge.TotalSeconds)
+            return null;
+        if (klineAge.Value > cfg.KlineQuietMaxSilenceSeconds)
+            return null;
+
+        if (_klineProbeInFlight.ContainsKey(symbol))
+            return "pending";
+        if (_nextKlineProbeUtc.TryGetValue(symbol, out var next) && next > nowUtc)
+            return "pending";
+
+        if (!_klineProbeInFlight.TryAdd(symbol, 0))
+            return "pending";
+        _nextKlineProbeUtc[symbol] = nowUtc.AddSeconds(cfg.KlineQuietProbeCooldownSeconds);
+        try
+        {
+            var verdict = await ProbeKlineSilenceAsync(symbol, klineAge.Value, bookAge, ct);
+            _metrics.RecordKlineProbe(verdict);
+            if (verdict == "quiet-no-trades")
+            {
+                _marketAnalyzer.MarkKlineQuietVerified(symbol, DateTime.UtcNow,
+                    TimeSpan.FromSeconds(cfg.KlineQuietGraceSeconds),
+                    TimeSpan.FromSeconds(cfg.KlineQuietMaxSilenceSeconds));
+            }
+            return verdict;
+        }
+        finally
+        {
+            _klineProbeInFlight.TryRemove(symbol, out _);
+        }
+    }
+
+    /// <summary>
+    /// Phase 1.3: факты REST-пробы «свеча не меняется, потому что не было сделок» против «стрим мёртв»:
+    /// последняя REST-свеча (open/close/volume) vs локальная, возраст последней agg-сделки по серверному
+    /// времени, возраст нашего последнего kline-тика. REST впереди WS или есть сделки новее тика —
+    /// stream-dead; REST совпадает и сделок с последнего тика не было — quiet-no-trades.
+    /// Отказ пробы — probe-failed: причина не подтверждена, fail-closed в обычное восстановление.
+    /// </summary>
+    private async Task<string> ProbeKlineSilenceAsync(string symbol, double klineAgeSeconds, double? bookAgeSeconds, CancellationToken ct)
+    {
+        try
+        {
+            var restTask = _restClient.GetKlinesAsync(symbol, _config.Trading.CandleInterval, 2, ct);
+            var tradeTask = _restClient.GetLastAggTradeTimeAsync(symbol, ct);
+            var serverTask = _restClient.GetServerTimeAsync(ct);
+            await Task.WhenAll(restTask, tradeTask, serverTask);
+
+            var rest = restTask.Result;
+            var lastTradeMs = tradeTask.Result;
+            var serverNowMs = serverTask.Result;
+            var local = GetCurrentCandle(symbol);
+
+            var restCandle = rest.Count > 0 ? rest[^1] : null;
+            var restNewer = restCandle != null && (local == null
+                || restCandle.OpenTime > local.OpenTime
+                || (restCandle.OpenTime == local.OpenTime
+                    && (restCandle.Close != local.Close || restCandle.Volume != local.Volume)));
+
+            double? tradeAgeSeconds = lastTradeMs.HasValue
+                ? Math.Max(0d, (serverNowMs - lastTradeMs.Value) / 1000d)
+                : null;
+            // Сделки новее нашего последнего kline-тика (с запасом на часы) — WS пропускает данные.
+            var tradesNewerThanKline = tradeAgeSeconds.HasValue && tradeAgeSeconds.Value < klineAgeSeconds - 5d;
+
+            var verdict = restNewer || tradesNewerThanKline ? "stream-dead" : "quiet-no-trades";
+            var detail = verdict == "quiet-no-trades"
+                ? "REST-свеча совпадает с локальной, сделок с последнего kline-тика не было — легитимное молчание тихой пары; quarantine/recovery не запускаются"
+                : "REST впереди локальной свечи/есть более новые сделки — WS kline пропускает данные, обычное восстановление";
+            TradeLog.DataKlineProbe(symbol, verdict, klineAgeSeconds, bookAgeSeconds, tradeAgeSeconds, restNewer, detail);
+            return verdict;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            TradeLog.DataKlineProbe(symbol, "probe-failed", klineAgeSeconds, bookAgeSeconds, null, false,
+                "REST-проба не удалась — причина молчания не подтверждена, fail-closed в обычное восстановление: " + ex.Message);
+            return "probe-failed";
+        }
     }
 
     /// <summary>P0.3: REST-прогрев истории. Успех пишет DATA-REST-RELOAD, а не «входы разрешены».</summary>
@@ -3186,6 +3296,30 @@ public sealed class TradingEngine : IAsyncDisposable
         {
             ForgetRecovery(symbol);
             return;
+        }
+
+        // Phase 1.3 (шаг 17): молчит только kline, стакан жив — REST-проба причины до resubscribe.
+        // Тихая пара после REST-прогрева не даёт kline-тиков без сделок: без пробы она снова прошла
+        // бы полный цикл resubscribe → reconnect → quarantine → park (churn ENJ/STRAX/DASH).
+        if (silentTarget == "kline" && cfg.KlineQuietProbeEnabled)
+        {
+            var probe = await TryProbeQuietKlineAsync(symbol, DateTime.UtcNow,
+                TimeSpan.FromSeconds(cfg.MarketDataMaxAgeSeconds), ct);
+            if (probe == "quiet-no-trades")
+            {
+                // Quiet подтверждён: live-подтверждение завершено живым стаканом, карантин (если был)
+                // снят тем же фактом. Recovery-цикл по символу останавливается без эскалации.
+                ForgetRecovery(symbol);
+                return;
+            }
+            if (probe == "pending")
+            {
+                // Проба в полёте или cooldown не истёк: не эскалируем, повторим по готовности пробы.
+                _nextMarketDataRecoveryAttemptUtc[symbol] = _nextKlineProbeUtc.TryGetValue(symbol, out var nextProbe)
+                    ? nextProbe
+                    : DateTime.UtcNow.AddSeconds(cfg.KlineQuietProbeCooldownSeconds);
+                return;
+            }
         }
 
         if (attempts < cfg.MarketDataMaxResubscribeAttempts)

@@ -16,6 +16,7 @@ public partial class TradingViewModel : ObservableObject
 	private readonly ITradeHistoryRepository _tradeHistory;
 	private readonly ILogger<TradingViewModel> _logger;
 	private readonly ExchangeAccountService _account;
+	private readonly E1Runtime _e1;
 	[ObservableProperty] private ObservableCollection<ExchangePosition> _exchangePositions = new();
 	[ObservableProperty] private ObservableCollection<Order> _exchangeOpenOrders = new();
 	[ObservableProperty] private string _accountStatusText = "Аккаунт ещё не опрошен";
@@ -56,21 +57,32 @@ public partial class TradingViewModel : ObservableObject
 	[ObservableProperty]
 	private string _parkedStatusText = "Изолированных пар нет: все стримы обслуживаются обычным recovery.";
 
+	/// <summary>Blocker 9: незамкнутые E1 lifecycle — терминальный unresolved без биржевого входа.</summary>
+	[ObservableProperty]
+	private ObservableCollection<UnresolvedOutcomeRow> _unresolvedOutcomes = new();
+
+	/// <summary>Blocker 9: пояснение e1_unresolved и операторских путей разрешения.</summary>
+	[ObservableProperty]
+	private string _unresolvedStatusText = "E1-unresolved: список ещё не опрошен.";
+
 	public TradingViewModel(
 		PositionManager positionManager,
 		TradingEngine engine,
 		ITradeHistoryRepository tradeHistory,
 		ILogger<TradingViewModel> logger,
-		ExchangeAccountService account)
+		ExchangeAccountService account,
+		E1Runtime e1)
 	{
 		_positionManager = positionManager;
 		_engine = engine;
 		_tradeHistory = tradeHistory;
 		_logger = logger;
 		_account = account;
+		_e1 = e1;
 		UpdateAccount();
 		RefreshExternalCandidates();
 		RefreshParkedSymbols();
+		_ = RefreshUnresolvedOutcomesAsync();
 
 		// Загрузка начальных данных
 		foreach (var pos in _positionManager.GetOpenPositions())
@@ -197,6 +209,142 @@ public partial class TradingViewModel : ObservableObject
 		finally
 		{
 			RefreshParkedSymbols();
+		}
+	}
+
+	/// <summary>
+	/// Blocker 9: перечитать активные unresolved E1 lifecycle (вход старше lookback myTrades и т.п.).
+	/// Это счётчик e1_unresolved из RECON-SUMMARY: критерий soak проверяет и его, а не только unresolved.
+	/// </summary>
+	public async Task RefreshUnresolvedOutcomesAsync()
+	{
+		try
+		{
+			var records = await _e1.GetActiveUnresolvedAsync();
+			var manual = UnresolvedOutcomes.ToDictionary(r => r.LifecycleId, r => r.ManualEntryPrice, StringComparer.Ordinal);
+			var notes = UnresolvedOutcomes.ToDictionary(r => r.LifecycleId, r => r.OperatorNote, StringComparer.Ordinal);
+			var rows = records.Select(record =>
+			{
+				var row = new UnresolvedOutcomeRow(record);
+				if (manual.TryGetValue(record.LifecycleId, out var m)) row.ManualEntryPrice = m;
+				if (notes.TryGetValue(record.LifecycleId, out var n)) row.OperatorNote = n;
+				return row;
+			}).ToList();
+
+			void Apply()
+			{
+				UnresolvedOutcomes.Clear();
+				foreach (var row in rows) UnresolvedOutcomes.Add(row);
+				UnresolvedStatusText = rows.Count == 0
+					? "Незамкнутых E1 lifecycle нет (e1_unresolved=0)."
+					: $"Незамкнутых E1 lifecycle: {rows.Count} — это e1_unresolved в RECON-SUMMARY. Вход не подтверждён биржевой историей. " +
+					  "Разбор: ручная цена входа (операторская оценка, НЕ validated net R) или архивация с заметкой. " +
+					  "Запись остаётся в ledger; автоматический reconcile решение оператора не откатывает.";
+			}
+
+			var dispatcher = Application.Current?.Dispatcher;
+			if (dispatcher != null && !dispatcher.CheckAccess()) dispatcher.Invoke(Apply);
+			else Apply();
+		}
+		catch (Exception ex)
+		{
+			_logger.LogWarning(ex, "Не удалось прочитать активные E1-unresolved lifecycle");
+			UnresolvedStatusText = "Ошибка чтения E1-unresolved: " + ex.Message;
+		}
+	}
+
+	/// <summary>Blocker 9: кнопка перечитывания списка незамкнутых lifecycle.</summary>
+	[RelayCommand]
+	private Task ReloadUnresolvedAsync() => RefreshUnresolvedOutcomesAsync();
+
+	/// <summary>
+	/// Blocker 9: операторское разрешение ручной ценой входа (basis=manual). Gross/net пересчитываются
+	/// от ручной цены как операторская оценка; RealizedNetR не публикуется. Запись исключается из
+	/// e1_unresolved и активных предупреждений, но остаётся Unresolved — это не биржевая evidence.
+	/// </summary>
+	[RelayCommand]
+	private async Task ResolveUnresolvedManualAsync(UnresolvedOutcomeRow? row)
+	{
+		if (row == null) return;
+		if (!row.TryGetManualPrice(out var price))
+		{
+			MessageBox.Show("Задайте положительную цену входа (число в колонке «Ручной вход»).",
+				"Некорректный ввод", MessageBoxButton.OK, MessageBoxImage.Warning);
+			return;
+		}
+
+		var confirm = MessageBox.Show(
+			$"Разобрать {row.Symbol} (lifecycle {row.ShortLifecycle}) ручной ценой входа {price:0.##########}?\n\n" +
+			$"Выход: {row.ExitQuantity:0.########}, dust: {row.DustQuantity:0.########}, причина: {row.ExitReason}.\n" +
+			"Gross/net будут пересчитаны от этой цены как ОПЕРАТОРСКАЯ ОЦЕНКА; RealizedNetR не публикуется.\n" +
+			"Запись исключается из e1_unresolved и активных предупреждений, но остаётся Unresolved\n" +
+			"(ручная цена — не биржевая evidence и не validated net R). Решение сохраняется в ledger.",
+			"Разбор E1: manual-entry", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+		if (confirm != MessageBoxResult.Yes) return;
+
+		try
+		{
+			var note = string.IsNullOrWhiteSpace(row.OperatorNote) ? null : row.OperatorNote.Trim();
+			var ok = await _e1.ResolveManualEntryAsync(row.LifecycleId, price, note);
+			UnresolvedStatusText = ok
+				? $"{row.Symbol}: lifecycle разобран оператором (manual-entry), исключён из e1_unresolved."
+				: $"{row.Symbol}: разрешение не выполнено — запись изменилась или уже разобрана; обновите список.";
+		}
+		catch (Exception ex)
+		{
+			_logger.LogError(ex, "Ошибка операторского разрешения E1 lifecycle {LifecycleId}", row.LifecycleId);
+			MessageBox.Show($"Не удалось разобрать lifecycle: {ex.Message}", "Ошибка",
+				MessageBoxButton.OK, MessageBoxImage.Error);
+		}
+		finally
+		{
+			await RefreshUnresolvedOutcomesAsync();
+		}
+	}
+
+	/// <summary>
+	/// Blocker 9: явная архивация терминального unresolved lifecycle (например legacy BNB, вход
+	/// старше lookback и биржевая история недоступна). Запись остаётся в ledger (аудиторский след),
+	/// но исключается из e1_unresolved, активных предупреждений и статистики. Требует заметку.
+	/// </summary>
+	[RelayCommand]
+	private async Task ArchiveUnresolvedAsync(UnresolvedOutcomeRow? row)
+	{
+		if (row == null) return;
+		var note = row.OperatorNote?.Trim();
+		if (string.IsNullOrWhiteSpace(note))
+		{
+			MessageBox.Show("Архивация требует заметку оператора (колонка «Заметка»): почему вход не восстановить — " +
+				"например «вход старше 72-ч lookback myTrades, биржевая история недоступна».",
+				"Нужна заметка", MessageBoxButton.OK, MessageBoxImage.Warning);
+			return;
+		}
+
+		var confirm = MessageBox.Show(
+			$"Архивировать {row.Symbol} (lifecycle {row.ShortLifecycle})?\n\n" +
+			$"Заметка: {note}\n\n" +
+			"Запись остаётся в ledger (аудиторский след), но исключается из e1_unresolved,\n" +
+			"активных предупреждений и статистики. Это НЕ валидация outcome: net PnL не публикуется.\n" +
+			"Автоматический reconcile архивацию не откатывает.",
+			"Архивация E1-unresolved", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+		if (confirm != MessageBoxResult.Yes) return;
+
+		try
+		{
+			var ok = await _e1.ArchiveUnresolvedAsync(row.LifecycleId, note);
+			UnresolvedStatusText = ok
+				? $"{row.Symbol}: lifecycle архивирован (unresolved-archive), исключён из e1_unresolved."
+				: $"{row.Symbol}: архивация не выполнена — запись изменилась или уже разобрана; обновите список.";
+		}
+		catch (Exception ex)
+		{
+			_logger.LogError(ex, "Ошибка архивации E1 lifecycle {LifecycleId}", row.LifecycleId);
+			MessageBox.Show($"Не удалось архивировать lifecycle: {ex.Message}", "Ошибка",
+				MessageBoxButton.OK, MessageBoxImage.Error);
+		}
+		finally
+		{
+			await RefreshUnresolvedOutcomesAsync();
 		}
 	}
 

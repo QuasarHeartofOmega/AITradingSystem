@@ -842,4 +842,183 @@ public class MarketDataIntegrityTests
         Assert.Contains("operator resumes 1", summary);
         Assert.Contains("reconnect budget skips 2", summary);
     }
+
+    // Phase 1.3 (шаг 17): REST-проба kline-молчания и политика свежести тихих пар.
+    // Тесты добавлены, но не запускались (сборки/тесты в этом шаге запрещены).
+
+    private static MarketAnalyzer WarmLiveAnalyzer(string symbol, DateTime now)
+    {
+        var analyzer = NewAnalyzer();
+        Assert.True(analyzer.TryReloadHistory(symbol, ClosedHistory(symbol, 250), Interval, 200, now, out _));
+        analyzer.NoteKline(symbol, now);
+        analyzer.NoteOrderBook(symbol, now);
+        Assert.True(analyzer.IsDataFresh(symbol, now, TimeSpan.FromSeconds(30), out _));
+        return analyzer;
+    }
+
+    [Fact]
+    public void Quiet_Kline_Verdict_Keeps_Quiet_Pair_Fresh_While_Book_Live()
+    {
+        var now = DateTime.UtcNow;
+        var analyzer = WarmLiveAnalyzer("ENJUSDT", now);
+
+        // Kline молчит 31 с при живом стакане — без пробы это stale-kline (churn ENJ/STRAX/DASH).
+        var later = now + TimeSpan.FromSeconds(31);
+        analyzer.NoteOrderBook("ENJUSDT", later);
+        Assert.False(analyzer.IsDataFresh("ENJUSDT", later, TimeSpan.FromSeconds(30), out var stale));
+        Assert.Equal("stale-kline", stale);
+
+        // REST-проба: сделок не было — quiet-grace подавляет stale-kline, пока стакан жив.
+        analyzer.MarkKlineQuietVerified("ENJUSDT", later, TimeSpan.FromSeconds(300), TimeSpan.FromSeconds(3600));
+        Assert.True(analyzer.IsKlineQuietVerified("ENJUSDT", later));
+        Assert.True(analyzer.IsDataFresh("ENJUSDT", later, TimeSpan.FromSeconds(30), out _));
+
+        // Grace истёк — снова stale-kline до следующей пробы (fail-closed, не вечный quiet).
+        var expired = later + TimeSpan.FromSeconds(301);
+        analyzer.NoteOrderBook("ENJUSDT", expired);
+        Assert.False(analyzer.IsKlineQuietVerified("ENJUSDT", expired));
+        Assert.False(analyzer.IsDataFresh("ENJUSDT", expired, TimeSpan.FromSeconds(30), out var again));
+        Assert.Equal("stale-kline", again);
+    }
+
+    [Fact]
+    public void Quiet_Kline_Hard_Cap_Returns_Stale_Even_When_Verified()
+    {
+        var now = DateTime.UtcNow;
+        var analyzer = WarmLiveAnalyzer("STRAXUSDT", now);
+
+        var later = now + TimeSpan.FromSeconds(31);
+        analyzer.NoteOrderBook("STRAXUSDT", later);
+        // Потолок молчания 60 с: даже подтверждённо тихая пара старше потолка — снова stale.
+        analyzer.MarkKlineQuietVerified("STRAXUSDT", later, TimeSpan.FromSeconds(300), TimeSpan.FromSeconds(60));
+
+        var beyondCap = now + TimeSpan.FromSeconds(61);
+        analyzer.NoteOrderBook("STRAXUSDT", beyondCap);
+        Assert.False(analyzer.IsKlineQuietVerified("STRAXUSDT", beyondCap));
+        Assert.False(analyzer.IsDataFresh("STRAXUSDT", beyondCap, TimeSpan.FromSeconds(30), out var reason));
+        Assert.Equal("stale-kline", reason);
+    }
+
+    [Fact]
+    public void Quiet_Kline_Requires_Fresh_Book()
+    {
+        var now = DateTime.UtcNow;
+        var analyzer = WarmLiveAnalyzer("DASHUSDT", now);
+
+        var later = now + TimeSpan.FromSeconds(31);
+        analyzer.NoteOrderBook("DASHUSDT", later);
+        analyzer.MarkKlineQuietVerified("DASHUSDT", later, TimeSpan.FromSeconds(300), TimeSpan.FromSeconds(3600));
+
+        // Стакан тоже протух — quiet не действует: мёртвый стрим по-прежнему детектится.
+        var bookStale = later + TimeSpan.FromSeconds(31);
+        Assert.False(analyzer.IsDataFresh("DASHUSDT", bookStale, TimeSpan.FromSeconds(30), out var reason));
+        Assert.Equal("stale-kline", reason);
+    }
+
+    [Fact]
+    public void Real_Kline_Tick_Clears_Quiet_Verdict()
+    {
+        var now = DateTime.UtcNow;
+        var analyzer = WarmLiveAnalyzer("ENJUSDT", now);
+
+        var later = now + TimeSpan.FromSeconds(31);
+        analyzer.NoteOrderBook("ENJUSDT", later);
+        analyzer.MarkKlineQuietVerified("ENJUSDT", later, TimeSpan.FromSeconds(300), TimeSpan.FromSeconds(3600));
+
+        // Сделки пошли снова: реальный kline-тик снимает quiet, свежесть — обычный возраст тика.
+        var tick = later + TimeSpan.FromSeconds(10);
+        analyzer.NoteKline("ENJUSDT", tick);
+        analyzer.NoteOrderBook("ENJUSDT", tick);
+        Assert.False(analyzer.IsKlineQuietVerified("ENJUSDT", tick));
+        Assert.True(analyzer.IsDataFresh("ENJUSDT", tick, TimeSpan.FromSeconds(30), out _));
+
+        var afterTick = tick + TimeSpan.FromSeconds(31);
+        analyzer.NoteOrderBook("ENJUSDT", afterTick);
+        Assert.False(analyzer.IsDataFresh("ENJUSDT", afterTick, TimeSpan.FromSeconds(30), out var reason));
+        Assert.Equal("stale-kline", reason);
+    }
+
+    [Fact]
+    public void Quiet_Verdict_Completes_Live_Confirmation_And_Lifts_Quarantine()
+    {
+        var analyzer = NewAnalyzer();
+        var now = DateTime.UtcNow;
+        const string symbol = "ENJUSDT";
+
+        // Kline-тик был до REST-прогрева; после прогрева живой только стакан.
+        analyzer.NoteKline(symbol, now - TimeSpan.FromSeconds(60));
+        analyzer.NoteOrderBook(symbol, now - TimeSpan.FromSeconds(60));
+        Assert.True(analyzer.TryReloadHistory(symbol, ClosedHistory(symbol, 250), Interval, 200, now, out _));
+        analyzer.NoteOrderBook(symbol, now + TimeSpan.FromSeconds(1));
+        Assert.False(analyzer.IsDataFresh(symbol, now + TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(30), out var awaiting));
+        Assert.Equal("awaiting-live-tick:kline", awaiting);
+
+        // Quiet-вердикт завершает live-подтверждение живым стаканом (kline без сделок не тикает).
+        analyzer.MarkKlineQuietVerified(symbol, now + TimeSpan.FromSeconds(1),
+            TimeSpan.FromSeconds(300), TimeSpan.FromSeconds(3600));
+        Assert.True(analyzer.TryConsumeLiveConfirmation(symbol, out _));
+        Assert.True(analyzer.IsDataFresh(symbol, now + TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(30), out _));
+
+        // Карантин за молчание kline снимается тем же фактом; серия обнуляется.
+        analyzer.Quarantine(symbol, "no-live-tick:stale-kline:silent-kline", now + TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(300));
+        Assert.True(analyzer.IsQuarantined(symbol, now + TimeSpan.FromSeconds(2), out _));
+        analyzer.NoteOrderBook(symbol, now + TimeSpan.FromSeconds(3));
+        analyzer.MarkKlineQuietVerified(symbol, now + TimeSpan.FromSeconds(3),
+            TimeSpan.FromSeconds(300), TimeSpan.FromSeconds(3600));
+        Assert.False(analyzer.IsQuarantined(symbol, now + TimeSpan.FromSeconds(3), out _));
+        Assert.True(analyzer.TryConsumeQuarantineLift(symbol, out var liftReason, out _));
+        Assert.Equal("quiet-no-trades", liftReason);
+        Assert.Equal(0, analyzer.GetQuarantineStreak(symbol));
+    }
+
+    [Fact]
+    public void Parked_Symbol_Is_Not_Quiet_Verified()
+    {
+        var now = DateTime.UtcNow;
+        var analyzer = WarmLiveAnalyzer("ENJUSDT", now);
+        analyzer.Park("ENJUSDT", "persistent-silence", now + TimeSpan.FromSeconds(31));
+
+        // Изоляция терминальна: quiet-вердикт не возвращает пару — только команда оператора.
+        analyzer.MarkKlineQuietVerified("ENJUSDT", now + TimeSpan.FromSeconds(31),
+            TimeSpan.FromSeconds(300), TimeSpan.FromSeconds(3600));
+        Assert.False(analyzer.IsDataFresh("ENJUSDT", now + TimeSpan.FromSeconds(31), TimeSpan.FromSeconds(30), out var reason));
+        Assert.StartsWith("parked:", reason);
+    }
+
+    [Fact]
+    public void Kline_Quiet_Config_Validation()
+    {
+        var config = new TradingConfig();
+        config.Validate(); // дефолты: cooldown 120 < grace 300 < cap 3600
+
+        Assert.Throws<InvalidOperationException>(() => new TradingConfig { KlineQuietProbeCooldownSeconds = 9 }.Validate());
+        Assert.Throws<InvalidOperationException>(() => new TradingConfig { KlineQuietGraceSeconds = 29 }.Validate());
+        Assert.Throws<InvalidOperationException>(() => new TradingConfig { KlineQuietMaxSilenceSeconds = 59 }.Validate());
+        // Grace должен быть больше cooldown, потолок — больше grace: иначе тихая пара попадает в recovery между пробами.
+        Assert.Throws<InvalidOperationException>(() => new TradingConfig { KlineQuietGraceSeconds = 120 }.Validate());
+        Assert.Throws<InvalidOperationException>(() => new TradingConfig { KlineQuietMaxSilenceSeconds = 300 }.Validate());
+
+        var custom = new TradingConfig
+        {
+            KlineQuietProbeCooldownSeconds = 60,
+            KlineQuietGraceSeconds = 120,
+            KlineQuietMaxSilenceSeconds = 600
+        };
+        custom.Validate();
+    }
+
+    [Fact]
+    public void Metrics_Record_Kline_Probe_Verdicts()
+    {
+        var metrics = new MetricsCollector();
+        metrics.RecordKlineProbe("quiet-no-trades");
+        metrics.RecordKlineProbe("quiet-no-trades");
+        metrics.RecordKlineProbe("stream-dead");
+        metrics.RecordKlineProbe("probe-failed");
+
+        Assert.Equal(2, metrics.KlineProbeQuiet);
+        Assert.Equal(1, metrics.KlineProbeStreamDead);
+        Assert.Equal(1, metrics.KlineProbeFailed);
+        Assert.Contains("kline probes quiet 2/dead 1/failed 1", metrics.GetSummary());
+    }
 }

@@ -482,6 +482,28 @@ public sealed class MetricsCollector : IRestRateLimitMetrics
     public void RecordMarketDataQuarantineLift() { lock (_lock) MarketDataQuarantineLifts++; }
 
     /// <summary>
+    /// Phase 1.3 (шаг 17): вердикты REST-пробы kline-молчания — quiet (легитимное молчание без сделок),
+    /// stream-dead (REST впереди WS), failed (проба не удалась, fail-closed). Видны в METRICS-сводке:
+    /// причина молчания ENJ/STRAX/DASH называется фактами, а не гипотезой.
+    /// </summary>
+    public long KlineProbeQuiet { get; private set; }
+    public long KlineProbeStreamDead { get; private set; }
+    public long KlineProbeFailed { get; private set; }
+
+    public void RecordKlineProbe(string verdict)
+    {
+        lock (_lock)
+        {
+            switch (verdict)
+            {
+                case "quiet-no-trades": KlineProbeQuiet++; break;
+                case "stream-dead": KlineProbeStreamDead++; break;
+                default: KlineProbeFailed++; break;
+            }
+        }
+    }
+
+    /// <summary>
     /// P0.3a шаги 3–4: backoff/эскалация карантина, фактические секунды карантина,
     /// collateral-эффект общего реконнекта и исходы recovery-циклов по символам.
     /// </summary>
@@ -802,6 +824,7 @@ public sealed class MetricsCollector : IRestRateLimitMetrics
                $"reconnect kept {MarketDataReconnectKept}/reloads {MarketDataReconnectReloads}, " +
                $"reconnect budget skips {MarketDataReconnectBudgetSkips}, " +
                $"symbol parks {MarketDataSymbolParks} (operator resumes {MarketDataOperatorResumes}, by symbol [{FormatCounts(MarketDataParksBySymbol)}]), " +
+               $"kline probes quiet {KlineProbeQuiet}/dead {KlineProbeStreamDead}/failed {KlineProbeFailed}, " +
                $"reconnect causes [{FormatCounts(MarketDataReconnectCauses)}], " +
                $"recovery cycles [{FormatRecoveryCycles()}], " +
                $"REST weight {RestUsedWeight}/{RestWeightLimit} (max {RestMaxUsedWeight}), " +
