@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -767,11 +767,15 @@ public sealed class E1Runtime
             await UpsertPositionOutcomeAsync(p, "reconcile-open", ct);
         }
 
-        foreach (var o in outcomes.Where(x => x.Status == OutcomeStatus.Unresolved))
+        foreach (var o in outcomes.Where(x => x.Status == OutcomeStatus.Unresolved && !x.IsOperatorResolved))
         {
             if (_positions.GetPositionById(o.LifecycleId) == null)
                 await FinalizeFromFillsAsync(o.LifecycleId, o.ExitReason.Length > 0 ? o.ExitReason : "reconcile", o.DustQuantity, ct);
         }
+
+        // Blocker 9: счётчик активных unresolved для RECON-SUMMARY (критерий soak проверяет и его).
+        var refreshed = await _ledger.LoadOutcomesAsync(ct);
+        E1UnresolvedCount = refreshed.Count(o => o.IsActiveUnresolved);
     }
 
     private async Task RecordAggregateFillAsync(Order order, FillRole role, string? decisionId,
@@ -849,7 +853,8 @@ public sealed class E1Runtime
             p.E1ProtectionConfirmed, p.E1ProtectionResolution);
         TrackEntryEvidence(p.Id, entryIncomplete);
         if (entryIncomplete && exitQty > 0m)
-            TradeLog.Warn("E1-OUTCOME-ENTRY-EVIDENCE", p.Symbol,
+            AlertEntryEvidenceOnce(p.Id, p.Symbol,
+                $"{entryQty}|{exitQty}|{p.DustExchangeQuantity}|{reason}|{p.EntryBasis}",
                 $"lifecycle={p.Id} entry_qty={LogOptions.N(entryQty)} exit_qty={LogOptions.N(exitQty)} dust={LogOptions.N(p.DustExchangeQuantity)} basis={p.EntryBasis} " +
                 "— вход не подтверждён биржевой историей; outcome остаётся unresolved, net R не публикуется");
 
@@ -887,6 +892,8 @@ public sealed class E1Runtime
         var outcomes = await _ledger.LoadOutcomesAsync(ct);
         var current = outcomes.FirstOrDefault(o => o.LifecycleId == lifecycleId);
         if (current == null || current.Status != OutcomeStatus.Unresolved) return;
+        // Blocker 9: разобранный оператором lifecycle (manual-entry/archive) не переписывается автоматически.
+        if (current.IsOperatorResolved) return;
         var fills = await _ledger.LoadFillsAsync(ct);
         var linked = SelectFills(fills, current.EntryIntentId, lifecycleId);
         var entry = linked.Where(f => f.Role == FillRole.Entry).ToList();
@@ -967,9 +974,13 @@ public sealed class E1Runtime
         // Закрытый historical outcome без entry-evidence остаётся Unresolved для статистики,
         // но не должен навсегда блокировать новые входы после рестарта.
         TrackEntryEvidence(current.LifecycleId, _positions.GetPositionById(current.LifecycleId) != null);
-        TradeLog.Warn("E1-OUTCOME-ENTRY-EVIDENCE", current.Symbol,
+        // Blocker 9: терминальный lifecycle алертится один раз на изменение состояния, а не на каждый refresh.
+        AlertEntryEvidenceOnce(current.LifecycleId, current.Symbol,
+            $"{entryQty}|{exitQty}|{dust}|{reason}",
             $"lifecycle={current.LifecycleId} entry_qty={LogOptions.N(entryQty)} exit_qty={LogOptions.N(exitQty)} dust={LogOptions.N(dust)} " +
             $"reason={reason} — терминальный выход записан как unresolved: вход не подтверждён биржевой историей");
+        // Blocker 9: операторское разрешение/архивация не стирается повторным refresh.
+        if (current.IsOperatorResolved) return;
         await RecordOutcomeAsync(current with
         {
             Status = OutcomeStatus.Unresolved,
@@ -1055,6 +1066,14 @@ public sealed class E1Runtime
         {
             var existing = (await _ledger.LoadOutcomesAsync(ct))
                 .FirstOrDefault(o => o.LifecycleId == record.LifecycleId);
+            // Blocker 9: операторское разрешение — терминальное решение человека; автоматический
+            // refresh/reconcile не имеет права откатить его обратно в неразобранный unresolved.
+            if (existing != null && existing.IsOperatorResolved && !record.IsOperatorResolved)
+            {
+                _logger.LogDebug("E1 outcome {LifecycleId} operator-resolved ({Resolution}); skipping automatic rewrite",
+                    record.LifecycleId, existing.OperatorResolution);
+                return;
+            }
             if (existing != null && existing.Status != OutcomeStatus.Unresolved)
             {
                 // Final evidence is immutable. Repeated reconcile/protection passes are idempotent no-ops,
@@ -1098,6 +1117,132 @@ public sealed class E1Runtime
         if (string.IsNullOrWhiteSpace(lifecycleId)) return;
         if (incomplete) _entryEvidenceGaps[lifecycleId] = 0;
         else _entryEvidenceGaps.TryRemove(lifecycleId, out _);
+    }
+
+    /// <summary>
+    /// Blocker 9: структурное состояние терминального entry-evidence алерта по lifecycle.
+    /// E1-алерты не дедуплицируются by design, но вечный повтор одной и той же терминальной
+    /// записи (legacy BNB ×3001 за окно) — это спам, а не новое событие. Пишем один раз на
+    /// изменение состояния (entry/exit/dust/reason/basis), а не на каждый refresh/reconcile.
+    /// </summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _entryEvidenceAlertState =
+        new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Blocker 9: число активных unresolved lifecycle (EntryEvidenceIncomplete/незакрытый outcome,
+    /// НЕ разобранных оператором). Видно в RECON-SUMMARY рядом с unresolved; критерий soak проверяет оба.
+    /// Пересчитывается на каждом ReconcileAsync из ledger.
+    /// </summary>
+    public int E1UnresolvedCount { get; private set; }
+
+    /// <summary>Blocker 9: однократный терминальный entry-evidence алерт на изменение состояния.</summary>
+    private void AlertEntryEvidenceOnce(string lifecycleId, string symbol, string payload, string detail)
+    {
+        if (string.IsNullOrWhiteSpace(lifecycleId)) return;
+        if (_entryEvidenceAlertState.TryGetValue(lifecycleId, out var prev) && string.Equals(prev, payload, StringComparison.Ordinal))
+            return;
+        _entryEvidenceAlertState[lifecycleId] = payload;
+        TradeLog.Warn("E1-OUTCOME-ENTRY-EVIDENCE", symbol, detail);
+    }
+
+    /// <summary>
+    /// Blocker 9: операторское разрешение терминального unresolved lifecycle ручной ценой входа.
+    /// Запись остаётся Unresolved + EntryEvidenceIncomplete (операторская цена — не биржевая evidence,
+    /// поэтому НЕ статистически пригодна и не validated net R), но помечается OperatorResolution=manual-entry:
+    /// исключается из активных предупреждений и счётчика e1_unresolved. Gross/net пересчитываются от
+    /// ручной цены как операторская оценка; RealizedNetR не публикуется (initial risk legacy неизвестен).
+    /// </summary>
+    public async Task<bool> ResolveManualEntryAsync(string lifecycleId, decimal manualEntryPrice, string? note, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(lifecycleId) || manualEntryPrice <= 0m) return false;
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var outcomes = await _ledger.LoadOutcomesAsync(ct);
+            var current = outcomes.FirstOrDefault(o => o.LifecycleId == lifecycleId);
+            if (current == null || current.Status != OutcomeStatus.Unresolved || !current.EntryEvidenceIncomplete)
+                return false;
+
+            var fills = await _ledger.LoadFillsAsync(ct);
+            var exit = SelectFills(fills, current.EntryIntentId, lifecycleId).Where(f => f.Role != FillRole.Entry).ToList();
+            var exitQty = exit.Sum(f => f.Quantity);
+            var dust = current.DustQuantity;
+            var avgExit = WeightedPrice(exit);
+            var exitFeesKnown = exit.All(f => f.FeeValuation != FeeValuation.Unvalued);
+            var fees = exitFeesKnown ? exit.Sum(f => f.FeeQuote ?? 0m) : (decimal?)null;
+            // Операторская оценка gross/net от ручной цены входа. Не validated net R.
+            var gross = avgExit.HasValue && exitQty > 0m
+                ? (current.Side == OrderSide.Buy ? avgExit.Value - manualEntryPrice : manualEntryPrice - avgExit.Value) * exitQty
+                : (decimal?)null;
+            var net = gross.HasValue && fees.HasValue ? gross.Value - fees.Value : (decimal?)null;
+
+            var resolved = current with
+            {
+                OperatorResolution = "manual-entry",
+                OperatorResolvedAtUtc = DateTime.UtcNow,
+                OperatorNote = note ?? string.Empty,
+                ManualEntryPrice = manualEntryPrice,
+                EntryBasis = "manual",
+                AverageEntryPrice = manualEntryPrice,
+                EntryQuantity = exitQty + dust,
+                RealizedGrossQuote = gross,
+                RealizedFeesQuote = fees,
+                RealizedNetQuote = net,
+                RealizedNetR = null,
+                InitialRiskQuote = null,
+                UnresolvedReason = "entry-evidence-incomplete;operator-manual-entry"
+            };
+            await _ledger.RecordOutcomeAsync(resolved, ct);
+            _entryEvidenceAlertState.TryRemove(lifecycleId, out _);
+            TrackEntryEvidence(lifecycleId, false);
+            E1UnresolvedCount = (await _ledger.LoadOutcomesAsync(ct)).Count(o => o.IsActiveUnresolved);
+            TradeLog.Info("E1-OPERATOR-RESOLVED", current.Symbol,
+                $"lifecycle={lifecycleId} resolution=manual-entry price={LogOptions.N(manualEntryPrice)} exit_qty={LogOptions.N(exitQty)} dust={LogOptions.N(dust)} " +
+                "— оператор задал цену входа; запись исключена из e1_unresolved, остаётся не validated net R (операторская оценка)");
+            return true;
+        }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>
+    /// Blocker 9: явная архивация терминального unresolved lifecycle. Запись остаётся в ledger
+    /// (аудиторский след), но OperatorResolution=unresolved-archive исключает её из активных
+    /// предупреждений, счётчика e1_unresolved и статистики. Требует заметку оператора.
+    /// </summary>
+    public async Task<bool> ArchiveUnresolvedAsync(string lifecycleId, string note, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(lifecycleId) || string.IsNullOrWhiteSpace(note)) return false;
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var outcomes = await _ledger.LoadOutcomesAsync(ct);
+            var current = outcomes.FirstOrDefault(o => o.LifecycleId == lifecycleId);
+            if (current == null || current.Status != OutcomeStatus.Unresolved || !current.EntryEvidenceIncomplete)
+                return false;
+
+            var resolved = current with
+            {
+                OperatorResolution = "unresolved-archive",
+                OperatorResolvedAtUtc = DateTime.UtcNow,
+                OperatorNote = note,
+                UnresolvedReason = "entry-evidence-incomplete;operator-archived"
+            };
+            await _ledger.RecordOutcomeAsync(resolved, ct);
+            _entryEvidenceAlertState.TryRemove(lifecycleId, out _);
+            TrackEntryEvidence(lifecycleId, false);
+            E1UnresolvedCount = (await _ledger.LoadOutcomesAsync(ct)).Count(o => o.IsActiveUnresolved);
+            TradeLog.Info("E1-OPERATOR-ARCHIVED", current.Symbol,
+                $"lifecycle={lifecycleId} resolution=unresolved-archive — запись сохранена в ledger, исключена из e1_unresolved и статистики; note={note}");
+            return true;
+        }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>Blocker 9: список активных unresolved lifecycle для операторского UI/разбора.</summary>
+    public async Task<IReadOnlyList<OutcomeLedgerRecord>> GetActiveUnresolvedAsync(CancellationToken ct = default)
+    {
+        var outcomes = await _ledger.LoadOutcomesAsync(ct);
+        return outcomes.Where(o => o.IsActiveUnresolved).OrderBy(o => o.Symbol, StringComparer.OrdinalIgnoreCase).ToList();
     }
 
     private static List<FillLedgerRecord> SelectFills(IReadOnlyList<FillLedgerRecord> fills, string? entryIntentId, string? positionId)

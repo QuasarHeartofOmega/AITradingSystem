@@ -597,6 +597,16 @@ public sealed class BinanceRestClient : IBinanceRestClient, IDisposable
         return response.ServerTime;
     }
 
+    /// <summary>Phase 1.3: время последней agg-сделки (мс) для REST-пробы kline-молчания.</summary>
+    public async Task<long?> GetLastAggTradeTimeAsync(string symbol, CancellationToken ct = default)
+    {
+        var query = $"symbol={symbol.ToUpperInvariant()}&limit=1";
+        var response = await SendRequestAsync<List<BinanceAggTrade>>(
+            $"/api/v3/aggTrades?{query}", HttpMethod.Get, signed: false, ct: ct, marketData: true);
+        if (response.Count == 0) return null;
+        return response[^1].Time;
+    }
+
     /// <summary>P0.5: listenKey user-data stream. Подпись не нужна — только заголовок X-MBX-APIKEY.</summary>
     public async Task<string> CreateListenKeyAsync(CancellationToken ct = default)
     {
@@ -624,27 +634,44 @@ public sealed class BinanceRestClient : IBinanceRestClient, IDisposable
     private async Task EnsureTimeSyncedAsync(CancellationToken ct)
     {
         if (!_config.SyncServerTime || _timeSynced) return;
+        await SyncServerTimeAsync(ct, force: false);
+    }
+
+    /// <summary>
+    /// Warmup-fix (-1021): единый источник server-time offset для ВСЕХ подписанных request-путей.
+    /// Offset берётся с того же хоста, что и подписанные запросы (marketData:false → RestBaseUrl),
+    /// а не с mainnet market-data хоста: раньше GetServerTimeAsync шёл на mainnet, а подпись — на
+    /// Demo/Testnet, и расхождение часов между хостами давало повторный -1021 даже после TIME-SYNC.
+    /// force=true — принудительный resync после -1021 (сбрасывает кэш offset).
+    /// </summary>
+    private async Task SyncServerTimeAsync(CancellationToken ct, bool force)
+    {
+        if (!_config.SyncServerTime) return;
+        if (!force && _timeSynced) return;
 
         await _timeSyncLock.WaitAsync(ct);
         try
         {
-            if (_timeSynced) return;
+            if (!force && _timeSynced) return;
 
             var localBefore = DateTime.UtcNow.ToUnixMilliseconds();
-            var serverTime = await GetServerTimeAsync(ct);
+            // Тот же base, что и у подписанных запросов (marketData:false).
+            var response = await SendRequestAsync<BinanceServerTime>(
+                "/api/v3/time", HttpMethod.Get, signed: false, ct: ct, marketData: false);
             var localAfter = DateTime.UtcNow.ToUnixMilliseconds();
             var latency = (localAfter - localBefore) / 2;
 
-            _serverTimeOffsetMs = serverTime - localBefore - latency;
+            var previous = _serverTimeOffsetMs;
+            _serverTimeOffsetMs = response.ServerTime - localBefore - latency;
             _timeSynced = true;
 
-            ExchangeLog.Info("TIME-SYNC", null,
-                $"offset_ms={_serverTimeOffsetMs} rtt_ms={localAfter - localBefore}");
+            ExchangeLog.Info(force ? "TIME-SYNC-RESYNC" : "TIME-SYNC", null,
+                $"offset_ms={_serverTimeOffsetMs} previous_offset_ms={previous} rtt_ms={localAfter - localBefore} host={_config.RestBaseUrl}");
         }
         catch (Exception ex)
         {
             ExchangeLog.Warn("TIME-SYNC-FAIL", null, "используем локальные часы", ex);
-            _timeSynced = true; // не блокируем торговлю из-за недоступности /time
+            if (!force) _timeSynced = true; // не блокируем торговлю из-за недоступности /time
         }
         finally
         {
@@ -764,11 +791,14 @@ public sealed class BinanceRestClient : IBinanceRestClient, IDisposable
                 var (apiCode, apiMessage) = ParseApiError(content);
                 ExchangeLog.ApiError(method.Method, fullUrl, (int)response.StatusCode, content, apiCode, apiMessage);
 
-                // -1021: часы уехали — пересинхронизируем и повторим.
+                // -1021: часы уехали — принудительный resync с ТОГО ЖЕ хоста и немедленный retry
+                // запроса (до фейла recon). Раньше resync был, но запрос не повторялся (-1021 не
+                // считался транзиентным) → RECON-FAIL → EXECUTION-STATE-BLOCKED на ~1 мин.
                 if (apiCode == -1021)
                 {
-                    _timeSynced = false;
-                    await EnsureTimeSyncedAsync(ct);
+                    ExchangeLog.Warn("TIME-SYNC-RETRY", null,
+                        $"endpoint={endpoint} attempt={attempt}/{maxAttempts} code=-1021 — принудительный resync offset и повтор запроса");
+                    await SyncServerTimeAsync(ct, force: true);
                 }
 
                 // P1.6: явная ветка rate-limit — 429 / -1003 / 418 (IP-бан).
@@ -794,7 +824,8 @@ public sealed class BinanceRestClient : IBinanceRestClient, IDisposable
                         $"backoff_ms={LogOptions.N(rateLimitBackoff.TotalMilliseconds)} — все запросы приостановлены до окончания бана");
                 }
 
-                var transient = IsTransient(response.StatusCode, apiCode);
+                // -1021 транзиентен после resync: повторяем запрос с новым offset, а не роняем recon.
+                var transient = IsTransient(response.StatusCode, apiCode) || apiCode == -1021;
                 var error = new BinanceApiException((int)response.StatusCode, apiCode, apiMessage, content);
 
                 if (!transient || attempt >= maxAttempts)
@@ -803,6 +834,8 @@ public sealed class BinanceRestClient : IBinanceRestClient, IDisposable
                 lastError = error;
                 // Ретрай не раньше окончания бана (он мог быть продлён параллельным ответом).
                 var delay = GetRetryDelay(attempt, response);
+                // -1021: offset уже пересинхронизирован — повторяем немедленно, без backoff.
+                if (apiCode == -1021) delay = TimeSpan.Zero;
                 if (rateLimited)
                 {
                     var banRemaining = WeightBudget.GetBanRemaining(DateTime.UtcNow);

@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Text.RegularExpressions;
 using Serilog;
 using Serilog.Events;
@@ -484,6 +484,25 @@ public static class NewsLog
         Ch.Debug("NEWS-CONTEXT symbol={Symbol} items={Count}\n{Block}",
             symbol, count, LogOptions.Block("NEWS CONTEXT", context));
     }
+
+    /// <summary>Warmup-fix: итог одного опроса провайдеров — даже «0 релевантных» виден в канале.</summary>
+    public static void PollSummary(int providersOk, int providersFailed, int fetched, int relevant, int symbolsWithNews, double elapsedMs)
+    {
+        Ch.Information(
+            "NEWS-POLL providers_ok={Ok} providers_failed={Failed} fetched={Fetched} relevant={Relevant} symbols_with_news={Symbols} elapsed_ms={Elapsed}",
+            providersOk, providersFailed, fetched, relevant, symbolsWithNews, LogOptions.N(elapsedMs));
+    }
+
+    /// <summary>Warmup-fix: периодический heartbeat живости news-пайплайна (отличает «нет новостей» от «не работает»).</summary>
+    public static void Liveness(bool enabled, bool pipelineAlive, int providersAvailable, int cachedSymbols, int cachedItems,
+        double lastUpdateAgeSeconds, long polls, long failures, string detail)
+    {
+        var level = pipelineAlive ? LogEventLevel.Information : LogEventLevel.Warning;
+        Ch.Write(level,
+            "NEWS-LIVENESS enabled={Enabled} alive={Alive} providers_available={Providers} cached_symbols={Symbols} cached_items={Items} last_update_age_s={Age} polls={Polls} failures={Failures} — {Detail}",
+            enabled, pipelineAlive, providersAvailable, cachedSymbols, cachedItems,
+            LogOptions.N(lastUpdateAgeSeconds, "F0"), polls, failures, detail);
+    }
 }
 
 /// <summary>
@@ -864,15 +883,17 @@ public static class TradeLog
     }
 
     public static void ReconSummary(int positions, int orphanOco, int orphanOrders, int externalOrders,
-        int protectionMissing, int unresolved, bool entriesAllowed, int activeEntries = 0, int skippedActiveEntryCancels = 0)
+        int protectionMissing, int unresolved, bool entriesAllowed, int activeEntries = 0, int skippedActiveEntryCancels = 0,
+        int e1Unresolved = 0)
     {
+        // Blocker 9: e1_unresolved — отдельный счётчик незамкнутых E1 lifecycle рядом с unresolved.
         var payload = string.Join('|', positions, orphanOco, orphanOrders, externalOrders,
-            protectionMissing, unresolved, entriesAllowed, activeEntries, skippedActiveEntryCancels);
+            protectionMissing, unresolved, entriesAllowed, activeEntries, skippedActiveEntryCancels, e1Unresolved);
         if (!LogGate.Pass("recon-summary", payload, out var repeats)) return;
 
         Ch.Information(
-            "RECON-SUMMARY positions={Positions} orphan_oco={OrphanOco} orphan_orders={OrphanOrders} external_orders={External} protection_missing={Missing} unresolved={Unresolved} entries_allowed={Allowed} active_entries={ActiveEntries} skipped_active_entry_cancels={Skipped}{Repeats}",
-            positions, orphanOco, orphanOrders, externalOrders, protectionMissing, unresolved,
+            "RECON-SUMMARY positions={Positions} orphan_oco={OrphanOco} orphan_orders={OrphanOrders} external_orders={External} protection_missing={Missing} unresolved={Unresolved} e1_unresolved={E1Unresolved} entries_allowed={Allowed} active_entries={ActiveEntries} skipped_active_entry_cancels={Skipped}{Repeats}",
+            positions, orphanOco, orphanOrders, externalOrders, protectionMissing, unresolved, e1Unresolved,
             entriesAllowed, activeEntries, skippedActiveEntryCancels, ExchangeLog.Repeats(repeats));
     }
 

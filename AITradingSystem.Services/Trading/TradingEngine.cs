@@ -1,4 +1,4 @@
-﻿using AITradingSystem.Common.Configuration;
+using AITradingSystem.Common.Configuration;
 using AITradingSystem.Common.Diagnostics;
 using AITradingSystem.Common.Logging;
 using AITradingSystem.Core.Models.Enums;
@@ -54,6 +54,8 @@ public sealed class TradingEngine : IAsyncDisposable
 
     private CancellationTokenSource? _cts;
     private Task? _mainLoop;
+    /// <summary>Warmup-fix: фоновая загрузка модели — детерминированный контур не ждёт GGUF.</summary>
+    private Task? _modelLoadTask;
     private BotStatus _status = BotStatus.Stopped;
 
     private readonly Dictionary<string, OHLCV> _currentCandles = new();
@@ -334,10 +336,9 @@ public sealed class TradingEngine : IAsyncDisposable
             _reconciliation.Configure(ApplyExchangeFillAsync, AdoptOrphanPositionAsync);
             await _reconciliation.StartAsync(ct);
 
-            // P0.5: модель загружается только если роль не Off — детерминированный путь работает без неё.
-            if (aiRole != AiRole.Off)
-                await _aiModel.LoadAsync(ct);
-            else
+            // Warmup-fix: загрузка модели больше НЕ блокирует старт детерминированного контура.
+            // Она уходит в фон после старта основного цикла (см. ниже); роль Off не грузит модель вовсе.
+            if (aiRole == AiRole.Off)
                 TradeLog.Info("LLM-ROLE-OFF", null, "модель не загружается, вход только из engine setup");
 
             // P0.4: граница торгового дня — по часам биржи, а не локального процесса.
@@ -477,6 +478,41 @@ public sealed class TradingEngine : IAsyncDisposable
             // Запуск основного цикла (только входы и пересмотр позиции моделью)
             _mainLoop = Task.Run(() => MainLoopAsync(_cts.Token), _cts.Token);
 
+            // Warmup-fix: фоновая загрузка модели ПОСЛЕ старта цикла. 77–78 с загрузки GGUF больше
+            // не задерживают первую итерацию (LOOP-HEARTBEAT-MISSING на прогреве) и не блокируют
+            // защиту/реконсиляцию. LlmVeto/пересмотр позиции проверяют IsLoaded и не падают без модели.
+            if (aiRole != AiRole.Off)
+            {
+                _metrics.BeginModelWarmup();
+                var loadToken = _cts.Token;
+                _modelLoadTask = Task.Run(async () =>
+                {
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    try
+                    {
+                        TradeLog.Info("MODEL-LOAD-START", null,
+                            $"role={aiRole} — фоновая загрузка модели; детерминированный контур уже работает");
+                        await _aiModel.LoadAsync(loadToken);
+                        sw.Stop();
+                        TradeLog.Info("MODEL-LOAD-COMPLETE", null,
+                            $"role={aiRole} elapsed_s={LogOptions.N(sw.Elapsed.TotalSeconds, "F1")} — модель готова, LLM-роли активны");
+                    }
+                    catch (OperationCanceledException) when (loadToken.IsCancellationRequested)
+                    {
+                        TradeLog.Info("MODEL-LOAD-CANCELLED", null, "загрузка модели отменена остановкой движка");
+                    }
+                    catch (Exception ex)
+                    {
+                        TradeLog.Error("MODEL-LOAD-FAILED", null,
+                            $"role={aiRole} — модель не загружена; детерминированный контур продолжает работать, LLM-роли недоступны", ex);
+                    }
+                    finally
+                    {
+                        _metrics.EndModelWarmup();
+                    }
+                }, loadToken);
+            }
+
             SetStatus(BotStatus.Running);
             _logger.LogInformation("Торговый движок запущен");
         }
@@ -572,6 +608,8 @@ public sealed class TradingEngine : IAsyncDisposable
             _logger.LogWarning(ex, "Не удалось отключить WebSocket при откате запуска");
         }
 
+        await AwaitModelLoadAsync();
+
         try
         {
             await _aiModel.UnloadAsync();
@@ -584,6 +622,24 @@ public sealed class TradingEngine : IAsyncDisposable
         _cts?.Dispose();
         _cts = null;
         _mainLoop = null;
+        _modelLoadTask = null;
+    }
+
+    /// <summary>Warmup-fix: дождаться фоновой загрузки модели перед выгрузкой (ограниченно).</summary>
+    private async Task AwaitModelLoadAsync()
+    {
+        var task = _modelLoadTask;
+        if (task == null) return;
+        try
+        {
+            var completed = await Task.WhenAny(task, Task.Delay(TimeSpan.FromSeconds(10)));
+            if (completed != task)
+                _logger.LogWarning("Фоновая загрузка модели не завершилась за 10 с при остановке; выгрузка подождёт её сама");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Фоновая загрузка модели завершилась с исключением при остановке");
+        }
     }
 
     /// <summary>
@@ -673,6 +729,8 @@ public sealed class TradingEngine : IAsyncDisposable
             _logger.LogWarning(ex, "Ошибка отключения WebSocket при остановке");
         }
 
+        await AwaitModelLoadAsync();
+
         try
         {
             await _aiModel.UnloadAsync();
@@ -694,6 +752,7 @@ public sealed class TradingEngine : IAsyncDisposable
         _cts?.Dispose();
         _cts = null;
         _mainLoop = null;
+        _modelLoadTask = null;
 
         SetStatus(BotStatus.Stopped);
         _logger.LogInformation("Торговый движок остановлен");
@@ -1791,6 +1850,14 @@ public sealed class TradingEngine : IAsyncDisposable
 
         var preScore = _calibrator.PreScore(indicators);
         TradeLog.Decision(symbol, "PRE-SCORE", $"{preScore.Summary}; {preScore.ReasonsText} (сопровождение позиции)");
+
+        // Warmup-fix: модель ещё грузится в фоне — пересмотр позиции LLM пропускается без исключения.
+        // Детерминированное сопровождение (SL/TP/trailing) от модели не зависит.
+        if (!_aiModel.IsLoaded)
+        {
+            LogWaiting(symbol, "LLM-пересмотр пропущен: модель ещё загружается (фоновый warmup)");
+            return;
+        }
 
         var newsContext = await _sentimentAnalyzer.GetNewsContextAsync(symbol, ct);
         var signal = await _aiModel.GetTradingSignalAsync(

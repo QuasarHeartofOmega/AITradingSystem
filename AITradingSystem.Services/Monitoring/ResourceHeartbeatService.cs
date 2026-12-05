@@ -35,6 +35,8 @@ public sealed class ResourceHeartbeatService : IDisposable
     private CancellationTokenSource? _cts;
     private Task? _loop;
     private double _baselineWorkingSetMb;
+    /// <summary>Warmup-fix: момент завершения прогрева, для которого уже сброшен memory-baseline.</summary>
+    private DateTime? _baselineResetForWarmupUtc;
 
     /// <summary>Окно тренда памяти: не меньше 10 минут, иначе тренд — это шум GC.</summary>
     private static readonly TimeSpan TrendWindow = TimeSpan.FromMinutes(30);
@@ -102,6 +104,22 @@ public sealed class ResourceHeartbeatService : IDisposable
         var heapMb = GC.GetTotalMemory(forceFullCollection: false) / 1048576d;
         var uptime = now - BuildInfo.ProcessStartUtc;
 
+        // Warmup-fix: после завершения фоновой загрузки модели сбрасываем memory-baseline и окно
+        // регрессии — скачок working set при загрузке GGUF (6+ ГБ) не является утечкой и не должен
+        // ловиться трендом (лог 04.12: MEMORY-GROWTH 28692 МБ/ч на загрузке, стационарный тренд плоский).
+        var warmupCompleted = _metrics.ModelWarmupCompletedUtc;
+        if (warmupCompleted.HasValue && _baselineResetForWarmupUtc != warmupCompleted)
+        {
+            lock (_sampleLock)
+            {
+                _memorySamples.Clear();
+                _baselineWorkingSetMb = workingSetMb;
+            }
+            _baselineResetForWarmupUtc = warmupCompleted;
+            TradeLog.Info("MEMORY-BASELINE-RESET", null,
+                $"ws_baseline_mb={LogOptions.N(workingSetMb, "F1")} reason=model-warmup-complete — окно тренда памяти начато заново после прогрева");
+        }
+
         double trendMbPerHour;
         lock (_sampleLock)
         {
@@ -110,6 +128,13 @@ public sealed class ResourceHeartbeatService : IDisposable
             _memorySamples.RemoveAll(s => now - s.AtUtc > TrendWindow);
             trendMbPerHour = ComputeTrendMbPerHour(_memorySamples);
         }
+
+        // Warmup-grace: загрузка модели и окно после неё — не зависание цикла и не утечка памяти.
+        var warmupActive = _metrics.ModelWarmupActive;
+        var inWarmupGrace = warmupCompleted.HasValue
+            && _config.ModelWarmupGraceSeconds > 0
+            && (now - warmupCompleted.Value).TotalSeconds < _config.ModelWarmupGraceSeconds;
+        var suppressWarmupAlerts = warmupActive || inWarmupGrace;
 
         var gpu = GpuProbe.Detect();
         var latency = _metrics.GetInferencePercentiles();
@@ -123,7 +148,7 @@ public sealed class ResourceHeartbeatService : IDisposable
             "gc_gen0={Gen0} gc_gen1={Gen1} gc_gen2={Gen2} vram_total_mb={VramTotal} vram_free_mb={VramFree} " +
             "engine_running={Running} loop_iterations={Iterations} loop_age_s={LoopAge} loop_last_ms={LoopLast} loop_max_ms={LoopMax} " +
             "inference_samples={Samples} inference_p50_ms={P50} inference_p90_ms={P90} inference_p99_ms={P99} inference_max_ms={InfMax} " +
-            "execution_queue_depth={Queue} build={Build}",
+            "execution_queue_depth={Queue} model_warmup_active={WarmupActive} model_warmup_grace={WarmupGrace} build={Build}",
             LogOptions.N(uptime.TotalSeconds), LogOptions.N(workingSetMb, "F1"), LogOptions.N(privateMb, "F1"),
             LogOptions.N(heapMb, "F1"), LogOptions.N(_baselineWorkingSetMb, "F1"), LogOptions.N(trendMbPerHour, "F1"),
             process.HandleCount, process.Threads.Count,
@@ -134,16 +159,26 @@ public sealed class ResourceHeartbeatService : IDisposable
             LogOptions.N(_metrics.LastLoopDurationMs), LogOptions.N(_metrics.MaxLoopDurationMs),
             latency.Samples, LogOptions.N(latency.P50), LogOptions.N(latency.P90),
             LogOptions.N(latency.P99), LogOptions.N(latency.Max),
-            _metrics.ExecutionQueueDepth, BuildInfo.Hash);
+            _metrics.ExecutionQueueDepth, warmupActive, inWarmupGrace, BuildInfo.Hash);
 
-        CheckLoopLiveness(loopAge);
-        CheckMemoryTrend(trendMbPerHour, workingSetMb);
+        CheckLoopLiveness(loopAge, suppressWarmupAlerts);
+        CheckMemoryTrend(trendMbPerHour, workingSetMb, suppressWarmupAlerts);
         CheckInferenceLatency(latency);
     }
 
-    private void CheckLoopLiveness(double? loopAgeSeconds)
+    private void CheckLoopLiveness(double? loopAgeSeconds, bool suppressWarmupAlerts)
     {
         if (!_metrics.EngineRunning) return;
+
+        // Warmup-fix: фоновая загрузка модели больше не блокирует цикл, но на всякий случай
+        // (медленный REST-прогрев на старте) grace подавляет ложный LOOP-HEARTBEAT-MISSING.
+        if (suppressWarmupAlerts)
+        {
+            if (loopAgeSeconds.HasValue && loopAgeSeconds.Value >= _config.LoopHeartbeatStallSeconds)
+                TradeLog.Info("LOOP-HEARTBEAT-WARMUP", null,
+                    $"loop_age_s={LogOptions.N(loopAgeSeconds.Value, "F0")} — прогрев модели/стартовое окно, алерт зависания подавлен (warmup-grace)");
+            return;
+        }
 
         var threshold = _config.LoopHeartbeatStallSeconds;
         var stalled = loopAgeSeconds.HasValue
@@ -157,10 +192,12 @@ public sealed class ResourceHeartbeatService : IDisposable
             error: true);
     }
 
-    private void CheckMemoryTrend(double trendMbPerHour, double workingSetMb)
+    private void CheckMemoryTrend(double trendMbPerHour, double workingSetMb, bool suppressWarmupAlerts)
     {
         var limit = _config.MemoryGrowthAlertMbPerHour;
         if (limit <= 0 || trendMbPerHour < limit) return;
+        // Warmup-fix: скачок baseline при загрузке модели — не утечка; алерт только после grace.
+        if (suppressWarmupAlerts) return;
 
         Alert("MEMORY-GROWTH", "memory-growth",
             $"working_set={LogOptions.N(workingSetMb, "F1")}MB тренд={LogOptions.N(trendMbPerHour, "F1")}MB/ч " +

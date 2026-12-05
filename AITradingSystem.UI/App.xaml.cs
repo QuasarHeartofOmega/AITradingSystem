@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 using System.Windows;
 using System.Windows.Threading;
 using AITradingSystem.Common.Configuration;
@@ -170,6 +170,9 @@ public partial class App : Application
             // Phase 3.1: heartbeat ресурсов пишется с момента старта процесса — включая окно
             // до нажатия «Старт», иначе тренд памяти soak начинается с середины прогона.
             _host.Services.GetRequiredService<ResourceHeartbeatService>().Start();
+            // Warmup-fix (news-liveness): heartbeat живости news-пайплайна с момента старта процесса,
+            // чтобы пустой канал news отличался от «новостей нет» (лог 02–04.12: только RUN-HEADER 3 дня).
+            _host.Services.GetRequiredService<NewsAggregator>().StartLiveness();
 
             var mainWindow = _host.Services.GetRequiredService<MainWindow>();
 
@@ -180,6 +183,7 @@ public partial class App : Application
                 {
                     if (_host != null)
                     {
+                        _host.Services.GetRequiredService<NewsAggregator>().StopLiveness();
                         await _host.StopAsync(TimeSpan.FromSeconds(5));
                         _host.Dispose();
                         _host = null;

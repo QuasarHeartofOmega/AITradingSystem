@@ -19,6 +19,16 @@ public sealed class NewsAggregator
     private readonly SemaphoreSlim _updateLock = new(1, 1);
     private DateTime _lastUpdate = DateTime.MinValue;
 
+    // Warmup-fix (news-liveness): счётчики опросов для heartbeat живости пайплайна.
+    private long _polls;
+    private long _failures;
+    private int _lastProvidersOk;
+    private int _lastProvidersFailed;
+    private int _lastFetched;
+    private int _lastRelevant;
+    private CancellationTokenSource? _livenessCts;
+    private Task? _livenessLoop;
+
     public NewsAggregator(
         NewsConfig config,
         IEnumerable<INewsProvider> providers,
@@ -107,8 +117,10 @@ public sealed class NewsAggregator
                     return;
             }
 
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             var allNews = new List<NewsItem>();
             var succeeded = 0;
+            var failed = 0;
 
             foreach (var provider in _providers)
             {
@@ -131,19 +143,31 @@ public sealed class NewsAggregator
                 }
                 catch (Exception ex)
                 {
+                    failed++;
                     NewsLog.Failure(provider.Name, ex, "обновление ленты");
                     _logger.LogError(ex, "Ошибка получения новостей от {Provider}", provider.Name);
                 }
             }
 
+            Interlocked.Increment(ref _polls);
+            _lastProvidersOk = succeeded;
+            _lastProvidersFailed = failed;
+            _lastFetched = allNews.Count;
+
             if (succeeded == 0)
             {
+                Interlocked.Increment(ref _failures);
+                _lastRelevant = 0;
                 _logger.LogWarning("Все новостные провайдеры недоступны — сохраняем предыдущий кэш");
                 lock (_cachedNews) _lastUpdate = DateTime.UtcNow; // не спамим запросами каждый цикл
+                // Warmup-fix: даже полностью неудачный опрос виден в канале news.
+                NewsLog.PollSummary(succeeded, failed, allNews.Count, 0, 0, sw.Elapsed.TotalMilliseconds);
                 return;
             }
 
             var grouped = FilterAndGroupBySymbol(allNews);
+            var relevant = grouped.Where(kv => kv.Key != "GENERAL").Sum(kv => kv.Value.Count);
+            _lastRelevant = relevant;
 
             lock (_cachedNews)
             {
@@ -155,10 +179,87 @@ public sealed class NewsAggregator
 
             _logger.LogInformation(
                 "Новости обновлены: {Total} статей, символов с новостями {Count}", allNews.Count, grouped.Count);
+            // Warmup-fix: итог опроса (в т.ч. «0 релевантных») — канал news больше не молчит сутки.
+            NewsLog.PollSummary(succeeded, failed, allNews.Count, relevant, grouped.Count, sw.Elapsed.TotalMilliseconds);
         }
         finally
         {
             _updateLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Warmup-fix (news-liveness): фоновый heartbeat живости news-пайплайна. Периодически опрашивает
+    /// провайдеров (независимо от того, запрашивает ли кто-то новости по символу) и пишет NEWS-LIVENESS,
+    /// чтобы «новостей нет» отличалось от «пайплайн не работает». Стартует на старте хоста, не кнопки торговли.
+    /// </summary>
+    public void StartLiveness()
+    {
+        if (!_config.Enabled || _config.LivenessHeartbeatSeconds <= 0 || _livenessCts != null)
+            return;
+        _livenessCts = new CancellationTokenSource();
+        var token = _livenessCts.Token;
+        _livenessLoop = Task.Run(() => LivenessLoopAsync(token), token);
+    }
+
+    private async Task LivenessLoopAsync(CancellationToken ct)
+    {
+        var interval = TimeSpan.FromSeconds(Math.Max(30, _config.LivenessHeartbeatSeconds));
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(interval, ct);
+                // Опрос по расписанию обновления (UpdateNewsIfNeeded сам соблюдает интервал).
+                await UpdateNewsIfNeededAsync(ct);
+                EmitLiveness();
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "NEWS-LIVENESS: сбойheartbeat опроса новостей");
+            }
+        }
+    }
+
+    private void EmitLiveness()
+    {
+        int cachedSymbols, cachedItems, providersAvailable;
+        double ageSeconds;
+        lock (_cachedNews)
+        {
+            cachedSymbols = _cachedNews.Count;
+            cachedItems = _cachedNews.Values.Sum(v => v.Count);
+            ageSeconds = _lastUpdate == DateTime.MinValue ? -1 : (DateTime.UtcNow - _lastUpdate).TotalSeconds;
+        }
+        providersAvailable = _providers.Count(p => p.IsAvailable);
+        var polls = Interlocked.Read(ref _polls);
+        var failures = Interlocked.Read(ref _failures);
+        // Пайплайн жив, если есть доступный провайдер и опросы не падают подряд; кэш может быть пуст (новостей нет).
+        var alive = _config.Enabled && providersAvailable > 0 && (polls == 0 || failures < polls || _lastProvidersOk > 0);
+        var detail = alive
+            ? $"последний опрос: ok={_lastProvidersOk} failed={_lastProvidersFailed} fetched={_lastFetched} relevant={_lastRelevant}"
+            : "пайплайн не подтверждён: нет доступных провайдеров или все опросы падают";
+        NewsLog.Liveness(_config.Enabled, alive, providersAvailable, cachedSymbols, cachedItems, ageSeconds, polls, failures, detail);
+    }
+
+    /// <summary>Остановить heartbeat живости (при остановке хоста).</summary>
+    public void StopLiveness()
+    {
+        try
+        {
+            _livenessCts?.Cancel();
+            _livenessLoop?.Wait(TimeSpan.FromSeconds(2));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "NEWS-LIVENESS: остановка завершилась с исключением");
+        }
+        finally
+        {
+            _livenessCts?.Dispose();
+            _livenessCts = null;
+            _livenessLoop = null;
         }
     }
 

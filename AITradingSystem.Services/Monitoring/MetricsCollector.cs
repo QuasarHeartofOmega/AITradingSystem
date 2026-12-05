@@ -138,6 +138,34 @@ public sealed class MetricsCollector : IRestRateLimitMetrics
     }
 
     /// <summary>
+    /// Blocker 9 / warmup: фоновая загрузка модели не должна блокировать первый цикл и не должна
+    /// считаться зависанием (LOOP-HEARTBEAT-MISSING) или утечкой памяти (MEMORY-GROWTH на скачке
+    /// baseline). Метрики прогрева читает ResourceHeartbeatService для warmup-grace и сброса baseline.
+    /// </summary>
+    public DateTime? ModelWarmupStartedUtc { get; private set; }
+    public DateTime? ModelWarmupCompletedUtc { get; private set; }
+    public bool ModelWarmupActive { get; private set; }
+
+    public void BeginModelWarmup()
+    {
+        lock (_lock)
+        {
+            ModelWarmupActive = true;
+            ModelWarmupStartedUtc = DateTime.UtcNow;
+            ModelWarmupCompletedUtc = null;
+        }
+    }
+
+    public void EndModelWarmup()
+    {
+        lock (_lock)
+        {
+            ModelWarmupActive = false;
+            ModelWarmupCompletedUtc = DateTime.UtcNow;
+        }
+    }
+
+    /// <summary>
     /// P0.2: зафиксировать задержку сопровождения позиции (тик пришёл → проверка началась).
     /// Критерий независимого контура: ≤1–2 с, иначе позиция снова защищена только «на бумаге».
     /// </summary>

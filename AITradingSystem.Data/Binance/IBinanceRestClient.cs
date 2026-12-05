@@ -133,6 +133,13 @@ public interface IBinanceRestClient
     Task<long> GetServerTimeAsync(CancellationToken ct = default);
 
     /// <summary>
+    /// Phase 1.3: время последней agg-сделки символа (мс), null — сделок нет.
+    /// REST-проба причины kline-молчания: «свеча не меняется, потому что не было сделок»
+    /// против «стрим мёртв». Публичный /api/v3/aggTrades?limit=1 (лёгкий weight).
+    /// </summary>
+    Task<long?> GetLastAggTradeTimeAsync(string symbol, CancellationToken ct = default);
+
+    /// <summary>
     /// P0.5: создать listenKey user-data stream (POST /api/v3/userDataStream).
     /// Ключ живёт 60 минут без keepalive.
     /// </summary>

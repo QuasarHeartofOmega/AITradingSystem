@@ -517,6 +517,15 @@ public sealed class TradingConfig
     /// <summary>Phase 3.1: порог p90 latency инференса, мс (0 — не алертить, только писать метрику).</summary>
     public int InferenceP90AlertMs { get; set; } = 0;
 
+    /// <summary>
+    /// Warmup-fix (Blocker 9 / шаг 16): grace-окно прогрева модели, секунд. Пока модель грузится
+    /// в фоне и в течение этого окна после завершения, LOOP-HEARTBEAT-MISSING и MEMORY-GROWTH
+    /// не алертят (загрузка GGUF — не зависание цикла и не утечка), а memory-baseline сбрасывается
+    /// после прогрева, чтобы скачок working set при загрузке не ловился окном регрессии.
+    /// 0 — grace выключен (телеметрия алертит сразу).
+    /// </summary>
+    public int ModelWarmupGraceSeconds { get; set; } = 240;
+
     /// <summary>Максимум одновременно открытых позиций.</summary>
     public int MaxOpenPositions { get; set; } = 3;
 
@@ -703,6 +712,9 @@ public sealed class TradingConfig
 
         if (InferenceP90AlertMs < 0 || InferenceP90AlertMs > 3_600_000)
             throw new InvalidOperationException("InferenceP90AlertMs должен быть в диапазоне [0; 3600000].");
+
+        if (ModelWarmupGraceSeconds < 0 || ModelWarmupGraceSeconds > 3600)
+            throw new InvalidOperationException("ModelWarmupGraceSeconds должен быть в диапазоне [0; 3600].");
 
         if (MaxOpenPositions < 1 || MaxOpenPositions > 32)
             throw new InvalidOperationException("MaxOpenPositions должен быть в диапазоне [1; 32].");

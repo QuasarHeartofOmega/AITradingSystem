@@ -117,6 +117,37 @@ public sealed record OutcomeLedgerRecord : LedgerRecord
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool EntryEvidenceIncomplete { get; init; }
+
+    /// <summary>
+    /// Blocker 9: операторское разрешение вечного unresolved lifecycle.
+    /// "" — не разобрано; "manual-entry" — оператор задал цену входа (basis=manual);
+    /// "unresolved-archive" — явная архивация (запись остаётся в ledger, но исключается
+    /// из активных предупреждений, счётчика e1_unresolved и статистики).
+    /// Поле пишется только когда непусто — payload hash ранее записанных строк не меняется.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public string OperatorResolution { get; init; } = string.Empty;
+
+    /// <summary>Blocker 9: момент операторского разрешения (UTC). Только когда resolution непуст.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public DateTime? OperatorResolvedAtUtc { get; init; }
+
+    /// <summary>Blocker 9: заметка оператора (обязательна для архивации, optional для manual-entry).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public string OperatorNote { get; init; } = string.Empty;
+
+    /// <summary>Blocker 9: цена входа, заданная оператором (basis=manual). Не биржевая evidence.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public decimal? ManualEntryPrice { get; init; }
+
+    /// <summary>Blocker 9: lifecycle разобран оператором (manual-entry или archive).</summary>
+    public bool IsOperatorResolved => !string.IsNullOrWhiteSpace(OperatorResolution);
+
+    /// <summary>Blocker 9: явная архивация — запись остаётся, но не активное предупреждение.</summary>
+    public bool IsArchived => string.Equals(OperatorResolution, "unresolved-archive", StringComparison.Ordinal);
+
+    /// <summary>Blocker 9: активный unresolved (не разобран оператором) — считается в e1_unresolved.</summary>
+    public bool IsActiveUnresolved => Status == OutcomeStatus.Unresolved && !IsOperatorResolved;
     public decimal RequestedQuantity { get; init; }
     public decimal RoundedQuantity { get; init; }
     public decimal EntryQuantity { get; init; }

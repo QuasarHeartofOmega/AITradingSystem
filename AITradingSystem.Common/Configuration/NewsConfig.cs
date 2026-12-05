@@ -52,6 +52,13 @@ public sealed class NewsConfig
     /// <summary>Включен ли анализ новостей.</summary>
     public bool Enabled { get; set; } = true;
 
+    /// <summary>
+    /// Warmup-fix (шаг 16): период heartbeat живости news-пайплайна, секунд. Канал news был пуст
+    /// 3 дня при cv=True — нельзя отличить «новостей нет» от «пайплайн не работает». Heartbeat
+    /// пишет итог опроса (даже «0 релевантных») и состояние провайдеров. 0 — выключить heartbeat.
+    /// </summary>
+    public int LivenessHeartbeatSeconds { get; set; } = 900;
+
     public void Validate()
     {
         if (UpdateIntervalMinutes < 1 || UpdateIntervalMinutes > 60)
@@ -74,5 +81,8 @@ public sealed class NewsConfig
 
         if (CryptocurrencyCvEnabled && string.IsNullOrWhiteSpace(CryptocurrencyCvBaseUrl))
             throw new InvalidOperationException("CryptocurrencyCvBaseUrl не указан.");
+
+        if (LivenessHeartbeatSeconds < 0 || LivenessHeartbeatSeconds > 86_400)
+            throw new InvalidOperationException("News:LivenessHeartbeatSeconds должен быть в диапазоне [0; 86400].");
     }
 }

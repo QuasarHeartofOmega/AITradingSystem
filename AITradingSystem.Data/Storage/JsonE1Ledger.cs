@@ -199,6 +199,22 @@ public sealed class JsonE1Ledger : IE1Ledger
             throw new LedgerConflictException("Closed outcome requires complete entry evidence");
         if (r.EntryEvidenceIncomplete && string.IsNullOrWhiteSpace(r.UnresolvedReason))
             throw new LedgerConflictException("Incomplete entry evidence requires an explicit unresolved reason");
+        // Blocker 9: операторское разрешение/архивация — только поверх незакрытого unresolved
+        // с неподтверждённым входом; не превращает запись в validated Closed outcome.
+        if (r.IsOperatorResolved)
+        {
+            if (r.Status != OutcomeStatus.Unresolved || !r.EntryEvidenceIncomplete)
+                throw new LedgerConflictException("Operator resolution requires an unresolved entry-evidence-incomplete outcome");
+            if (r.OperatorResolvedAtUtc is not { Kind: DateTimeKind.Utc })
+                throw new LedgerConflictException("Operator resolution requires a UTC timestamp");
+            if (r.IsArchived && string.IsNullOrWhiteSpace(r.OperatorNote))
+                throw new LedgerConflictException("Operator archive requires a note");
+            if (string.Equals(r.OperatorResolution, "manual-entry", StringComparison.Ordinal)
+                && (r.ManualEntryPrice is null || r.ManualEntryPrice <= 0))
+                throw new LedgerConflictException("Operator manual-entry requires a positive manual entry price");
+            if (!r.IsArchived && !string.Equals(r.OperatorResolution, "manual-entry", StringComparison.Ordinal))
+                throw new LedgerConflictException("Unknown operator resolution");
+        }
         if (r.ExitTimeUtc is { Kind: not DateTimeKind.Utc } || r.HoldingSeconds < 0 || r.UnprotectedSeconds < 0)
             throw new LedgerConflictException("Outcome time/duration is invalid");
         if (r.Status == OutcomeStatus.Closed)

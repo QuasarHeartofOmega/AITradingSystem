@@ -236,6 +236,16 @@ public sealed class BinanceMyTrade
     [JsonPropertyName("isMaker")] public bool IsMaker { get; set; }
 }
 
+/// <summary>Phase 1.3: agg-сделка для REST-пробы причины kline-молчания.</summary>
+public sealed class BinanceAggTrade
+{
+    [JsonPropertyName("a")] public long AggTradeId { get; set; }
+    [JsonPropertyName("p")] public string Price { get; set; } = "0";
+    [JsonPropertyName("q")] public string Quantity { get; set; } = "0";
+    [JsonPropertyName("T")] public long Time { get; set; }
+    [JsonPropertyName("m")] public bool IsBuyerMaker { get; set; }
+}
+
 public sealed class BinanceTickerPrice
 {
     [JsonPropertyName("symbol")] public string Symbol { get; set; } = string.Empty;

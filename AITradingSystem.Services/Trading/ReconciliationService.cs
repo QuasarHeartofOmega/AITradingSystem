@@ -408,9 +408,11 @@ public sealed class ReconciliationService : IAsyncDisposable
             else
                 TradeLog.ExecutionStateBlocked($"unknown-order-or-position-state:{unresolved}");
 
+            // Blocker 9: e1_unresolved виден рядом с unresolved; критерий soak проверяет оба.
+            var e1Unresolved = _e1?.E1UnresolvedCount ?? 0;
             TradeLog.ReconSummary(report.PositionsChecked, report.OrphanOcoLists, report.OrphanOrders,
                 report.ExternalOrders, report.ProtectionMissing, unresolved, IsExecutionStateTrusted,
-                report.ActiveEntries, report.SkippedActiveEntryCancels);
+                report.ActiveEntries, report.SkippedActiveEntryCancels, e1Unresolved);
 
 
 
