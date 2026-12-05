@@ -140,13 +140,21 @@ public sealed record OutcomeLedgerRecord : LedgerRecord
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public decimal? ManualEntryPrice { get; init; }
 
+    // Вычисляемые свойства НЕ должны попадать в сериализацию: PayloadHash пересчитывается
+    // при чтении каждой строки, и любой новый ключ в payload ломает хэши всех ранее
+    // записанных строк ("E1 ledger is corrupt ... refusing partial statistics").
+    // IsStatisticallyUsable ниже — исключение: он исторически пишется в payload.
+
     /// <summary>Blocker 9: lifecycle разобран оператором (manual-entry или archive).</summary>
+    [JsonIgnore]
     public bool IsOperatorResolved => !string.IsNullOrWhiteSpace(OperatorResolution);
 
     /// <summary>Blocker 9: явная архивация — запись остаётся, но не активное предупреждение.</summary>
+    [JsonIgnore]
     public bool IsArchived => string.Equals(OperatorResolution, "unresolved-archive", StringComparison.Ordinal);
 
     /// <summary>Blocker 9: активный unresolved (не разобран оператором) — считается в e1_unresolved.</summary>
+    [JsonIgnore]
     public bool IsActiveUnresolved => Status == OutcomeStatus.Unresolved && !IsOperatorResolved;
     public decimal RequestedQuantity { get; init; }
     public decimal RoundedQuantity { get; init; }
