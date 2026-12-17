@@ -27,7 +27,7 @@ LLM: Off / Shadow / VetoOnly / Explainer — вне детерминирован
 - `AITradingSystem.Services/Trading/ReconciliationService.cs` — user-data stream, инвентаризация ордеров/позиций.
 - `AITradingSystem.Core/RiskManagement/` — просадка, дневной лимит, портфельный риск, сайзинг, комиссии.
 
-**Текущий runtime-baseline (логи 02–04.12.2026, `logs.zip`):** решения имеют `source=EngineOnly`, LLM настроена как `Shadow`; модель загружается (Vulkan, оффлоад 23/41 на RX590), но за всё окно **ноль инференсов** (`inference_samples=0`, канал `ai` без `AI-INFERENCE`) — кандидатов на вход не было, все prior ≤ 0.46 при пороге 0.55. Новых bot entry fills нет. External BTCUSDT подхвачен в `Confirm` с `basis=mytrades-vwap` (chunked `myTrades` сработал, `-1127` нет), защищён OCO/trailing; биржевой SL исполнился, пока приложение было офлайн, после рестарта fill применён один раз, повторный подхват того же объёма заблокирован. Это первое runtime-подтверждение фикса Blocker 8, но E1 JSONL не предоставлен. Телеметрия шага 15 (RUN-HEADER/RESOURCE-HEARTBEAT/dedup/park) подтверждена логами. Открыто: legacy BNB lifecycle навсегда unresolved и спамит `E1-OUTCOME-ENTRY-EVIDENCE` (~3000 строк), загрузка модели блокирует первый цикл (~2.5 мин, `LOOP-HEARTBEAT-MISSING`), `MEMORY-GROWTH` ложно срабатывает на прогреве. Подробности и открытые блокеры — в [MASTER-PLAN.md](docs/history/MASTER-PLAN.md).
+**Текущий runtime-baseline (логи 06–07.12.2026, `logs.7z`):** первый непрерывный soak — **42.8 ч без рестартов** на замороженной версии (build `96e88ef5da6854e7`, RX590/Vulkan 23/41). **Впервые состоялись bot-входы**: 10 `ENGINE-ENTRY` → 3 fill (DOGE/BNB/XRP), OCO/trailing, биржевые SL DOGE/BNB применены к позиции **один раз** (`EXCHANGE-FILL-APPLIED` без повторного MARKET) — путь P0.9/1.5 впервые подтверждён runtime на собственных позициях. Фиксы шага 17 подтверждены: фоновая загрузка модели (5.4 с, цикл не блокируется), `LOOP-HEARTBEAT-MISSING=0`, `-1021=0`, однократный E1-алерт, счётчик `e1_unresolved` в `RECON-SUMMARY`, news-liveness жив, quiet-probe отличает «тихую живую пару» от мёртвого стрима (parked=0). **Приёмка soak не пройдена**: конец окна `unresolved=1 e1_unresolved=3 entries_allowed=False`. Открыты **Blocker 10** (собственные `e1-` entry-ордера распознаны recon как external → фантомные lifecycle → входы заблокированы на 5.2 ч до конца окна) и **Blocker 11-кандидат** (ступень памяти +3.4 ГБ на первом инференсе, шумный `MEMORY-GROWTH`). Shadow: 6/6 инференсов отменены по бюджету — польза модели по-прежнему нулевая. Подробности и открытые блокеры — в [MASTER-PLAN.md](docs/history/MASTER-PLAN.md).
 
 ## Важное о режимах торговли
 
@@ -65,11 +65,11 @@ LLM: Off / Shadow / VetoOnly / Explainer — вне детерминирован
 - Собственные входы бота запоминаются в `data/state/external_positions.json` (`BotOrderIds`) и исключаются из реконструкции VWAP ручного остатка даже после закрытия позиции. Отпущенный через `Release` объём уменьшается вслед за биржей, если оператор продал часть отпущенного (`EXTERNAL-RELEASE-CLAMP`).
 - При ручной продаже Mixed-позиции PnL атрибутируется раздельно: external-часть от цены external-входа, bot-часть от цены входа бота до смешивания (`BotEntryPrice`).
 
-> **Статус Blocker 8 (логи 02–04.12):** chunked `myTrades` ≤24 ч подтверждён runtime — external BTCUSDT 0.00832 подхвачен с `basis=mytrades-vwap`, каноническая identity `external:{lifecycle}` без double prefix, `-1127` в логах нет. Биржевой SL закрыл позицию, пока приложение было офлайн; после рестарта `EXCHANGE-FILL-APPLIED` применён один раз без повторного MARKET, `EXTERNAL-TERMINAL-CLOSE` заблокировал повторный детект того же объёма. Human OUTCOME: pnl −16.69 USDT (−3.23 %), fee 0.4848; E1 JSONL для сверки ledger-статуса не предоставлен. **Остаток (Blocker 9):** legacy BNB lifecycle (`7e5d3ba8…`, вход старше lookback) остаётся unresolved навсегда и повторяет `E1-OUTCOME-ENTRY-EVIDENCE` на каждом круге recon (~3000 строк за окно); `RECON-SUMMARY unresolved=0` его не показывает. Нужны ручной разбор/архивация таких записей и отдельный счётчик E1-unresolved.
+> **Статус Blocker 8/9/10 (логи 06–07.12):** фикс Blocker 8 (chunked `myTrades`, каноническая identity, однократное применение биржевого fill, запрет re-adoption) подтверждён runtime ещё на external BTCUSDT 02–04.12. Фиксы Blocker 9 подтверждены новым окном: `E1-OUTCOME-ENTRY-EVIDENCE` однократен (2 строки за 42.8 ч вместо 3001 за 16.7 ч), `e1_unresolved` виден в `RECON-SUMMARY`, legacy BNB-запись разобрана до окна. **Новая регрессия — Blocker 10:** распознавание «свой/чужой» сломано для собственного E1 entry-пути — префикс `e1-` отсутствует в `ReconciliationService.BotClientIdPrefixes`, поэтому все три собственных resting LIMIT_MAKER-входа классифицированы как `EXTERNAL-ORDER`, а orphan-adopt подхватил собственную позицию XRP. Реальных external-покупок в окне 06–07.12 не было — external-путь не упражнялся; fault-injection-приёмка Phase 1.7 остаётся открытой.
 
 ### Список символов
 
-`Trading:Symbols=[]` в `appsettings.json` **не означает пустой список**, если рядом есть `symbols.json` с непустым реестром. В предоставленном репозитории `symbols.json` задаёт 12 пар, включая `USDCUSDT` и `FDUSDUSDT`. В логах 02–04.12 активны **7 пар**: `BTTCUSDT,DOGEUSDT,DASHUSDT,XRPUSDT,ENJUSDT,STRAXUSDT,BNBUSDT`. `FLRUSDT` исключён как `exchange_not_trading`; BTC/ETH используются как benchmark, USDC/FDUSD исключены из трендовых входов. Прежний baseline «5 пар, BTTC/STRAX отключены» к этим логам не относится. Фактический список всегда определяется эффективным конфигом и доступностью окружения.
+`Trading:Symbols=[]` в `appsettings.json` **не означает пустой список**, если рядом есть `symbols.json` с непустым реестром. В предоставленном репозитории `symbols.json` задаёт 12 пар, включая `USDCUSDT` и `FDUSDUSDT`. В логах 06–07.12 активны **7 пар**: `BTTCUSDT,DOGEUSDT,DASHUSDT,XRPUSDT,ENJUSDT,STRAXUSDT,BNBUSDT`. `FLRUSDT` исключён как `exchange_not_trading`; BTC/ETH используются как benchmark, USDC/FDUSD исключены из трендовых входов. Молчание kline у ENJ/STRAX/DASH больше не карантинит здоровые «тихие» пары: REST-проба (`DATA-KLINE-PROBE`, 1410 проверок за окно) подтверждает вердикт `quiet-no-trades` — свеча не меняется, потому что на неликвидной Demo-паре нет сделок; park/эскалации за окно — ноль. Фактический список всегда определяется эффективным конфигом и доступностью окружения.
 
 ## Быстрый старт
 
@@ -102,72 +102,85 @@ dotnet build AITradingSystem.sln --configuration Release -p:LlamaGpuBackends=non
 - Модель и native-библиотеки не включены в репозиторий. На целевой машине настройте `AI:ModelPath` и раскладку библиотек LLamaSharp.
 - Ключи шифруются на целевой машине Windows через `SecretEncryptor`. Не добавляйте открытые ключи, личные конфигурации, логи и модели в Git.
 
-## Runtime-аудит: логи 02–04.12.2026 (`logs.zip`)
+## Runtime-аудит: логи 06–07.12.2026 (`logs.7z`)
 
-**Дата редакции:** 2026-12-05. Этот раздел заменяет прежний README-baseline 28–29.11; исторические аудиты 26–29.11 сохранены в [docs/history/MASTER-PLAN.md](docs/history/MASTER-PLAN.md).
+**Дата редакции:** 2026-12-17. Этот раздел заменяет прежний README-baseline 02–04.12; исторические аудиты 26.11–04.12 сохранены в [docs/history/MASTER-PLAN.md](docs/history/MASTER-PLAN.md) (§1a/§1b).
 
-Источники: `logs.zip` из репозитория — `trading/trades/exchange/ai/ai-native/news-20261202/03/04.log` (18 файлов, ~25 МБ). Время в логах — **+03:00**. E1 JSONL/state-файлы не предоставлены; соответствие бинарников checkout подтверждается только шапкой `build=f524c06e1d3ac6c2` (`1.0.0+3a1bf6bee…`).
+Источники: `logs.7z` — `trading/trades/exchange/ai/ai-native/news-20261206/07.log` (11 файлов). Время в логах — **+03:00**. E1 JSONL и `data/state` не предоставлены (`tools/collect_soak.py` не использован); соответствие бинарников checkout подтверждается только шапкой `build=96e88ef5da6854e7` (`1.0.0+653ed008…`).
 
 ### Что подтверждено
 
 | Область | Факт |
 |---|---|
 | Режим | Binance Demo + REAL ORDERS, не бумажная симуляция; `ai_role=Shadow`, `allow_short=false`, `market_entry=false` |
-| Окно | 3 прогона: 02.12 19:47 → 03.12 01:53 (~6.1 ч); 03.12 21:31–22:46 (~1.3 ч); 04.12 00:17–09:37 (~9.3 ч). Суммарно ~16.7 ч, максимум непрерывно ~9.3 ч — **не ≥24 ч soak** |
-| Заморозка | build/config hash (`f524c06e1d3ac6c2` / `41fad39b8927728c`), `formulas=indicators=2`, GPU/backend (RX590 Vulkan 23/41) одинаковы во всех прогонах |
-| Телеметрия | `RUN-HEADER` во всех каналах, `RESOURCE-HEARTBEAT` 60 с, dedup `repeats/escalation`, алерты `MEMORY-GROWTH`/`LOOP-HEARTBEAT-MISSING` сработали — шаг 15 подтверждён runtime |
-| Символы | 7 активных пар; `FLRUSDT` снова `exchange_not_trading`; причины исключений в `SYMBOL-UNIVERSE` |
-| Движок | EngineOnly; все `ENGINE-SIGNAL action=Hold` (max prior 0.46 < 0.55); новых bot entry fills и кандидатов нет |
-| LLM | Модель загружена (Qwen3-14B Q4_K_M, ctx 4096, KV F16, 23/41 слоёв), но `inference_samples=0`, `AI-INFERENCE=0` за всё окно — Shadow ни разу не вызывался |
-| External | BTCUSDT 0.00832: Confirm-подхват `basis=mytrades-vwap`, каноническая `external:{lifecycle}` identity, OCO + trailing приняты; `-1127` нет |
-| Защита офлайн | Биржевой SL (order `88071860322`, exit 58274.24) исполнился, пока приложение было выключено; после рестарта `EXCHANGE-FILL-APPLIED` один раз, без повторного MARKET; `EXTERNAL-TERMINAL-CLOSE` заблокировал re-adoption |
-| User-data | `410 POST /userDataStream` каждый старт → polling fallback; recon каждые 20 с |
-| Реконсиляция | `RECON-FAIL`: 0/0/1 (04.12 `-1021`); `LedgerConflict`/concurrent enumeration/`E1-EVIDENCE-DEFERRED` не наблюдались |
-| Данные | ENJ/STRAX/DASH stale-kline churn продолжается; park/resume/budget работают (см. ниже) |
-| Риск | equity 10003.47 → 9992.79 → 9994.64 (Demo); `valuation_complete=True`; BTC SL −16.69 USDT реализован 03.12 |
-| Ошибки биржи | `-1021` ×2 (04.12 04:58) с resync и восстановлением за ~1 мин; `exchangeInfo` HTTP-FAILED attempts=4 на старте 04.12; `429/-1003/-1127/-2010/-2011` нет |
+| Окно | Один непрерывный прогон 06.12 02:12 → 07.12 21:02 (**42.84 ч**, pid 16020), максимальный разрыв 60 с, рестартов нет, два пересечения 00:00 UTC — **критерий ≥24 ч выполнен впервые**; цель 48–72 ч не достигнута |
+| Заморозка | build/config hash (`96e88ef5da6854e7` / `8a04d5432206dc9d`), `formulas=indicators=2`, RX590 GME/Vulkan 23/41, ctx 4096 — постоянны |
+| Входы | **Первые bot-входы**: 10 `ENGINE-ENTRY` → 3 fill (DOGE/BNB/XRP 07.12 08:01–08:22); STRAX ×6 решений без fill; `ORDER-FILL-TIMEOUT` ×1 (первая попытка XRP) |
+| Защита | Биржевые SL DOGE/BNB → однократный `EXCHANGE-FILL-APPLIED`, без повторного MARKET, dust-остатки отделены — путь P0.9/1.5 подтверждён на собственных позициях |
+| Символы | 7 активных пар; quiet-probe `quiet-no-trades` работает: `PARKED=0`, `QUARANTINE-ESCALATED=0`, `MONITOR-LAG=0` |
+| Фиксы шага 17 | Фоновая загрузка модели 5.4 с, `MEMORY-BASELINE-RESET`, `LOOP-HEARTBEAT-MISSING=0`, `-1021=0`, однократный E1-алерт, `e1_unresolved` в summary, news-liveness `alive=True` |
+| User-data | `410 POST /userDataStream` ×2 (было 410 за 3 ч 26.11) → polling fallback; recon каждые 20 с |
+| Реконсиляция | `RECON-FAIL=0`, `E1-EVIDENCE-DEFERRED=0`; **но** конец окна `unresolved=1 e1_unresolved=3 entries_allowed=False` — Blocker 10 |
+| Ошибки биржи | `429/-1003/-1021/-1127/-2010/-2011` — ноль за окно; weight ≤ ~1500/6000 |
+| Отклонения от протокола | `soak_mode=false` (ротация 50 МБ/30 вместо soak-бюджета), запуск из `bin\Debug`, E1 JSONL/state не собраны, плановый fault-injection не проводился |
 
-Счётчики — **сырые строки**, если не указано иное. `trading` и `trades` пересекаются и не суммируются. `repeats` нельзя использовать как независимые торговые наблюдения.
+Счётчики — **сырые строки trading**, если не указано иное. `trading` и `trades` пересекаются и не суммируются. `repeats` нельзя использовать как независимые торговые наблюдения.
 
-### Счётчики по дням (trading, сырые строки)
+### Счётчики (trading, сырые строки за 42.8 ч)
 
-| Класс | 02.12 | 03.12 | 04.12 |
-|---|---:|---:|---:|
-| DECISION (PRE-SCORE/ENGINE-SIGNAL/др.) | 865 | 708 | 1905 |
-| E1-OUTCOME-ENTRY-EVIDENCE | 759 | 565 | 1677 |
-| DATA-STALE / QUARANTINE / RESUBSCRIBE | 120 / 70 / 349 | 67 / 31 / 157 | 132 / 70 / 318 |
-| DATA-WS-RECONNECT / BUDGET-EXHAUSTED | 24 / 33 | 19 / 17 | 38 / 33 |
-| QUARANTINE-ESCALATED / PARKED / RESUMED | 10 / 2 / 1 | 4 / 0 / 0 | 7 / 2 / 0 |
-| MEMORY-GROWTH / WIDE-SPREAD / EXTERNAL-DUST | 28 / 11 / 10 | 39 / 13 / 9 | 53 / 24 / 15 |
-| RECON-FAIL | 0 | 0 | 1 |
-| WRN всего / ERR всего | 1914 / 12 | 1170 / 4 | 2879 / 10 |
+| Класс | Значение |
+|---|---:|
+| DECISION / PRE-SCORE / HOLD (OUTCOME) | 7465 / 3965 / 3958 |
+| ENGINE-ENTRY → fills / ORDER-FILL-TIMEOUT | 10 → 3 / 1 |
+| E1-OUTCOME-ENTRY-EVIDENCE | 2 |
+| DATA-STALE / QUARANTINE / WS-RESUBSCRIBE | 534 / 30 / 450 |
+| WS-DOWN / WS-UP / RECONNECT / BUDGET-EXHAUSTED | 47 / 47 / 45 / 1 |
+| DATA-KLINE-PROBE / PARKED / QUARANTINE-ESCALATED | 1410 / 0 / 0 |
+| MEMORY-GROWTH | 494 |
+| WIDE-SPREAD | 858 |
+| EXECUTION-STATE-BLOCKED / E1-OUTCOME-ESTIMATE | 1506 / 750 |
+| RECON-FAIL / MONITOR-LAG / LOOP-HEARTBEAT-MISSING | 0 / 0 / 0 |
+| LOOP-STALL | 2 |
+| AI-INFERENCE / inference_samples | 6 / 0 |
+| WRN всего / ERR всего | 6522 / 11 |
 
-### Blocker 8: фикс подтверждён runtime, остаток — legacy unresolved (Blocker 9)
+### Первые bot-lifecycle (07.12)
 
-External BTCUSDT — первый сквозной сценарий с достоверным входом: chunked `myTrades` дал `mytrades-vwap` без `-1127`, identity каноническая, OCO/trailing приняты, биржевой SL сработал офлайн, fill применён один раз после рестарта, повторный подхват заблокирован. Human OUTCOME: pnl −16.69 (−3.23 %), fee 0.4848. E1 JSONL не предоставлен — ledger-статус (Closed, fees, net R) не сверен.
+| Symbol | Entry | Exit | Итог |
+|---|---|---|---|
+| DOGE 18078 @0.04966 | 08:01:24, OCO + trailing | Биржевой SL 08:51, 18061 @0.04964971 | pnl −17.94, fee 17.76; однократный fill applied, остаток 0.115 dust |
+| BNB 2.363 @464.72 | 08:15:48 | Биржевой SL 08:43, 2.361 @461.04088522 | pnl −9.68, fee 0.99; однократный fill applied, остаток 0.00022775 dust |
+| XRP 1401 @0.7838 | 08:22:05 (вторая попытка), OCO 1399.5 | 09:11 `NoExchangeProtection`; 15:48 операторский Manual IOC 1399.5 @0.7883 | pnl +3.79, fee 2.50, остаток 0.099 < minQty; **E1 unresolved** (Blocker 10) |
 
-**Blocker 9 (новый):** legacy BNB lifecycle `7e5d3ba8…` (entry_qty 1.923, exit_qty 1.921, вход старше 72-ч lookback) не может быть подтверждён историей и остаётся `Unresolved` навсегда. `E1-OUTCOME-ENTRY-EVIDENCE` повторяется на каждом круге recon — 3001 сырая строка за окно, доминирующий источник WRN-спама. Входы он не блокирует (позиция уже закрыта — так задумано), но `RECON-SUMMARY unresolved=0` его не видит: soak-критерий «unresolved=0» вводит в заблуждение. Нужны: однократный алерт на lifecycle, ручной разбор (`basis=manual`) или архивация, отдельный счётчик E1-unresolved в summary/отчёте soak.
+Human OUTCOME не является validated net R: E1 JSONL для сверки fees/net R не предоставлен. TP-ветка, kill-switch, 429, рестарт с открытой позицией не упражнялись.
 
-### P0.3a: park/resume/budget подтверждены, причина молчания kline — нет
+### Blocker 10: собственные ордера распознаны как external → фантомные lifecycle и вечный entry-freeze
 
-`DATA-QUARANTINE-ESCALATED` несёт `quarantined_total_s`/`next=park-after-2-more`; `DATA-SYMBOL-PARKED`: ENJ 02.12 21:09, STRAX 02.12 23:16, STRAX 04.12 01:26, ENJ 04.12 06:34; операторский `DATA-SYMBOL-RESUMED` ENJ 02.12 21:19 с `entries_allowed=False` до live-подтверждения; бюджет reconnect 6/6 исчерпывается в карантин, а не в разрыв сокета. Но ENJ/STRAX/DASH молчат все три дня: kline silent при свежем depth, `DATA-RECOVERY-REJECTED stale-history`. Гипотеза для проверки: на неликвидных Demo-парах 15m-свеча легитимно не обновляется без сделок, и порог свежести 30 с карантинит здоровые «тихие» пары — нужна проверка REST-пробой и политика свежести по ожидаемой частоте обновлений, а не только по возрасту тика.
+Все три собственных resting LIMIT_MAKER-входа классифицированы recon как `EXTERNAL-ORDER … поставлен не ботом`: DOGE `e1-6c086440…` (08:01:00 — через 19 с после `ACCEPTED id=2580172892`), BNB `e1-4f807d1b…` (08:15:40), XRP `e1-ba22beb4…` (08:17:00–40). `e1_unresolved` растёт 0→1→2→3 ровно в эти минуты — три фантомных external lifecycle, которые не замыкаются собственными fills.
 
-### Телеметрия: что сработало и что шумит
+Причина, согласующаяся с кодом: `ReconciliationService.BotClientIdPrefixes = { mkt-, ent-, cls-, oco-, sl-, tp- }` (`ReconciliationService.cs:160`) **не содержит `e1-`**, который E1 entry-path использует для clientOrderId; соседний `EntryPrefixes` (`:161`) — тоже. У XRP дополнительно: `EXEC-INTENT-NOT-FOUND` (08:16:43) по ордеру, который ещё жил на бирже; после fill второй попытки — `RECON-ADOPT` собственной позиции (08:22:06.070, qty=1401 — полный fill вместо sellable 1399.599) через 3 мс после записи `PROTECTION` движком, с немедленной отменой/перестановкой OCO; 09:11 — `NoExchangeProtection`.
 
-- **MEMORY-GROWTH — ложные срабатывания на прогреве:** 634.6 МБ/ч (02.12), 28692.3 МБ/ч (03.12, артефакт окна после рестарта), 254.8 МБ/ч при working set 248 МБ (04.12) — все эпизоды во время загрузки модели. Стационарный тренд 7.3 и −35.2 МБ/ч при WS ~6.2–6.4 ГБ (17 слоёв на CPU) — утечки не видно. Нужен сброс baseline после загрузки модели/исключение прогрева.
-- **LOOP-HEARTBEAT-MISSING 04.12 00:20:** engine-start 00:17:39, загрузка модели 00:18:48–00:20:05 (77 с; 03.12 — 78 с) блокирует первую итерацию цикла; алерт сработал штатно, цикл восстановился сам. Загрузку модели нужно увести из первого цикла или дать watchdog warmup-grace. `loop_max_ms` 14228 (04.12) / 6929 (03.12) — фаза не атрибутирована.
-- **`-1021` дважды за 9 с:** resync в 04:58:14 (`offset_ms=-20`), но запрос в 04:58:23 снова «1000ms ahead» → `RECON-FAIL` → `EXECUTION-STATE-BLOCKED` ~1 мин. Проверить, что все request-пути используют свежий offset, и делать resync+retry до фейла recon.
-- **News-канал пуст:** только RUN-HEADER, ноль news-активности за 3 дня при `cv=True` — живость news-пайплайна не подтверждена.
-- **Dedup работает:** `WIDE-SPREAD` (BTTC до 3.28 %), `EXTERNAL-DUST`, `DATA-STREAM-DIAG` идут с `repeats/escalation`; E1-алерты не подавляются by design — отсюда спам Blocker 9.
+Операторский Manual close 15:48 закрыл 1399.5, но outcome попал в lifecycle `5cf534fb…` без биржевого entry-evidence: `dust=1399.4873` при реальном остатке 0.099 — **расчёт dust неверен**. Итог: `EXECUTION-STATE-BLOCKED` (`e1:entry-evidence-gap` + `unknown-order-or-position-state:1`) с 15:48 до конца окна — **входы заблокированы 5.2 ч**; dedup эскалирует до repeats=552, но сам блок не разрешается. Первый `execution-state` блок появился ещё в 08:43:36, сразу после SL BNB.
+
+Требования к фиксу (п. 12 ближайшего порядка): единый источник распознавания собственных ордеров (префиксы включая `e1-` + intent-журнал + `BotOrderIds`), bounded retry для `EXEC-INTENT-NOT-FOUND`, guard гонки orphan-adopt во время entry/OCO-wiring (объём — sellable), замыкание фантомных lifecycle, исправление расчёта dust, операторский путь снятия entry-freeze. Детали — Blocker 10 в мастер-плане.
+
+### Blocker 11 (кандидат): ступень памяти на первом инференсе
+
+Working set 5581 МБ (06.12 21:20) → **8967 МБ (21:30)** — ступень **+3.4 ГБ точно на первом Shadow-инференсе** (21:24, 48.6 с, cancelled); далее плато 8.9–9.5 ГБ, последние ~20 ч ≈ +15 МБ/ч. GC heap +318 МБ, private +496 МБ — рост вне управляемой кучи (KV/compute-буферы llama.cpp?). Это **не монотонная утечка**, но ступень не атрибутирована и не заложена в бюджет машины; 494 алерта `MEMORY-GROWTH` (пиковые оконные тренды до 169 МБ/ч при пороге 150) не отличают разовую ступень от утечки и не дедуплицируются. Нужны: атрибуция аллокаций, baseline-reset после первого инференса, dedup/эскалация алерта.
+
+### Shadow/LLM: цена уплачена, польза нулевая
+
+6/6 инференсов `cancelled`, `generation_ms=0`: STRAX ×3 (48.6 / 11.1 / 10.7 с), DOGE/BNB/XRP по одному (~10.7–10.9 с). Бюджет ~10 с не покрывает генерацию 14B Q4 на RX590 — verdict не получен ни разу. `inference_samples=0` → перцентили p50/p90/p99 в heartbeat нулевые, алерт `INFERENCE-P90-HIGH` слеп. Ресурсная цена уплачена полностью (baseline ~6.3 ГБ + ступень 3.4 ГБ). Решение по роли (бюджет ≥ фактической генерации / модель меньше / периодический shadow-прогон / Off по дефолт) — п. 15 порядка. Предупреждение llama.cpp ≥ b9892 (fix #24812, RX590) сохраняется.
 
 ### Что нельзя считать закрытым
 
-- **Soak:** ~16.7 ч суммарно в 3 прогонах с паузами (03.12 01:53→21:31 офлайн ~19.6 ч); версия заморожена, но непрерывности ≥24 ч нет.
-- **Entry/post-only:** bot-входов не было; fill/cancel/partial/reject lifecycle не проверен.
-- **SL/TP:** биржевой SL → terminal fill → однократное применение подтверждены на external BTC; TP fill не наблюдался; E1 net R не сверен с JSONL.
-- **LLM:** Shadow загружен, но ни одного инференса; Off/VetoOnly/Explainer, prompt/response, KV-reuse, дегенерат и польза Shadow не измерены. Предупреждение llama.cpp ≥ b9892 (fix #24812, RX590) и control-looking token `</s>` при загрузке сохраняются.
-- **Kill-switch/429/fault-injection:** в окне не срабатывали; обязательны отдельными сессиями.
-- **Статистическое преимущество:** валидных закрытых bot-outcomes нет; прибыльность не доказана.
+- **Soak-приёмка (п. 11): FAIL** — `unresolved=1` и `e1_unresolved=3` на конце окна, память не плоская (ступень), Shadow-польза 0, fees/net R по JSONL не сверены. Непрерывность ≥24 ч и заморозка — выполнены; цель 48–72 ч, плановый fault-injection 2–4 ч и полные артефакты (`tools/collect_soak.py`, `SoakMode=true`) — нет.
+- **Entry/post-only:** первые maker-fill состоялись, но partial fill, post-only reject (`-2010`), cancel race не наблюдались; метрики `time_to_fill`/`fill_ratio`/`cancel_rate` не собираются; причины 6 STRAX-входов без fill не разобраны.
+- **SL/TP:** биржевой SL → однократное применение подтверждено на собственных позициях; TP fill не наблюдался; E1 net R не сверен с JSONL.
+- **External-путь:** реальных external-покупок в окне не было; сценарии Blocker 8 (lookback >24 ч, stale balance, concurrent reconcile) не упражнялись.
+- **LLM:** Off/VetoOnly/Explainer, prompt/response, KV-reuse, дегенерат и польза Shadow не измерены; отменённые инференсы невидимы для телеметрии.
+- **Kill-switch/429/рестарт с позицией/дрейф часов:** в окне не срабатывали; обязательны отдельными fault-injection сессиями.
+- **Статистическое преимущество:** 3 закрытых lifecycle (2 SL-минуса, 1 manual-плюс) — недостаточная выборка; прибыльность не доказана.
 
 ### Безопасность логов
 
@@ -175,10 +188,10 @@ External BTCUSDT — первый сквозной сценарий с дост�
 
 ### Следующий шаг
 
-1. Закрыть **Blocker 9**: однократный алерт + ручной разбор/архивация legacy unresolved lifecycle; E1-unresolved в `RECON-SUMMARY`/отчёте soak.
-2. Убрать артефакты прогрева: warmup-grace для `LOOP-HEARTBEAT-MISSING`/`MEMORY-GROWTH`, фоновая загрузка модели, resync+retry на `-1021`.
-3. Проверить причину молчания kline ENJ/STRAX/DASH (REST-проба, политика свежести для тихих пар).
-4. Повторить **непрерывный soak ≥24 ч** на замороженной версии с fault-injection и сбором E1 JSONL (`tools/collect_soak.py`), затем E1/E0 acceptance; только после этого оценивать edge и Live.
+1. **Фиксы Blocker 10/11 (п. 12 порядка):** единое распознавание собственных ордеров (`e1-` в обоих массивах префиксов + intent-журнал + `BotOrderIds`), гонки `EXEC-INTENT-NOT-FOUND`/orphan-adopt, замыкание фантомных lifecycle, расчёт dust, снятие вечного entry-freeze; атрибуция ступени памяти + baseline-reset/dedup `MEMORY-GROWTH`; телеметрия отменённых инференсов. Регрессионные юнит-тесты.
+2. **Повторный soak 48–72 ч** на замороженной версии: `SoakMode=true`, артефакты строго `tools/collect_soak.py` (E1 JSONL/`data/state` обязательны), плановый fault-injection 2–4 ч (сценарии Blocker 8/10: resting own entry дольше интервала recon, external Confirm adopt, рестарт с позицией, дрейф часов ±2 с, гонка OCO, dust, 429, ручное вмешательство).
+3. **Анализ soak → E1/E0 acceptance:** `unresolved=0` **и** `e1_unresolved=0`, один terminal outcome, validated fees/net R по JSONL, память плоская после первого инференса. Только затем formal close Phase 2/3.
+4. **Решение по Shadow** (цена/польза) и далее статистика/EdgeGate; Live запрещён до закрытого E0 и подтверждённого edge.
 
 Активный план: [docs/history/MASTER-PLAN.md](docs/history/MASTER-PLAN.md). Исторический движок: [docs/history/PLAN-PROFIT-ENGINE.md](docs/history/PLAN-PROFIT-ENGINE.md).
 
@@ -208,7 +221,7 @@ docs/                        настройка и исторические пл
 
 ## Статус проверки
 
-При подготовке этой редакции выполнялись **чтение docs и анализ runtime-логов `logs.zip` 2026-12-02/04 (+03:00)**: подсчёт событий по классам, проверка непрерывности по `RESOURCE-HEARTBEAT`, сверка build/config hash, разбор external BTC/BNB lifecycle, park/resume и инцидента `-1021`; точечное чтение кода (`E1Runtime`, `ReconciliationService`) для объяснения freeze/unresolved-семантики. Изменены только `README.md` и `docs/history/MASTER-PLAN.md`; исходный код не менялся. Компиляция, сборки, тестовые прогоны, GPU-инференс и новые ордера **не выполнялись**. Частичные runtime-подтверждения не означают закрытия всех P0, прохождения soak или торговой готовности.
+При подготовке этой редакции выполнялись **чтение docs и сверка runtime-логов `logs.7z` 2026-12-06/07 (+03:00)** с аудитом шага 18 мастер-плана: непрерывность по timestamp trading-канала, счётчики по классам, хронология Blocker 10 (EXTERNAL-ORDER/RECON-ADOPT/EXEC-INTENT-NOT-FOUND/entry-freeze), однократность `EXCHANGE-FILL-APPLIED`, ступень памяти по `RESOURCE-HEARTBEAT`, 6/6 отменённых инференсов, quiet-probe/news-liveness; точечное чтение кода (`ReconciliationService.cs:160–161`). Все ключевые счётчики шага 18 подтверждены; исправлен один — `MEMORY-GROWTH` 494, а не 988 (988 — ошибочная сумма trading+trades, trades зеркалит алерты байт-в-байт). Изменены только `README.md` и `docs/history/MASTER-PLAN.md` (счётчик + примечания); исходный код не менялся. Компиляция, сборки, тестовые прогоны, GPU-инференс и новые ордера **не выполнялись**. Частичные runtime-подтверждения не означают закрытия всех P0, прохождения soak-приёмки или торговой готовности.
 
 ## Лицензия
 
