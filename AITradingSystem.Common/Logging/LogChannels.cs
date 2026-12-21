@@ -206,6 +206,9 @@ public static class AiLog
     public static void Inference(string symbol, string role, string outcome, double elapsedMs,
         double queueWaitMs, int attempts, string backend, int contextSize, double lastGenerationMs)
     {
+        // Blocker 11 / Phase 2.6: телеметрия исходов инференса, включая отменённые.
+        // Без неё 6/6 cancelled в логах 06–07.12 не попадали ни в один счётчик/перцентиль.
+        AiInferenceTelemetry.Record(outcome, elapsedMs, queueWaitMs, attempts);
         Ch.Information(
             "AI-INFERENCE symbol={Symbol} role={Role} outcome={Outcome} elapsed_ms={Elapsed} queue_wait_ms={Queue} " +
             "attempts={Attempts} generation_ms={Generation} backend={Backend} ctx={Ctx}",

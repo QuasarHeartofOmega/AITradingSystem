@@ -37,6 +37,11 @@ public sealed class ResourceHeartbeatService : IDisposable
     private double _baselineWorkingSetMb;
     /// <summary>Warmup-fix: момент завершения прогрева, для которого уже сброшен memory-baseline.</summary>
     private DateTime? _baselineResetForWarmupUtc;
+    /// <summary>Blocker 11: момент первого завершённого инференса, для которого сброшен baseline.</summary>
+    private DateTime? _baselineResetForFirstInferenceUtc;
+    private double _lastWorkingSetMb;
+    private double _lastHeapMb;
+    private double _lastPrivateMb;
 
     /// <summary>Окно тренда памяти: не меньше 10 минут, иначе тренд — это шум GC.</summary>
     private static readonly TimeSpan TrendWindow = TimeSpan.FromMinutes(30);
@@ -120,6 +125,30 @@ public sealed class ResourceHeartbeatService : IDisposable
                 $"ws_baseline_mb={LogOptions.N(workingSetMb, "F1")} reason=model-warmup-complete — окно тренда памяти начато заново после прогрева");
         }
 
+        // Blocker 11: ступень working set на первом инференсе (KV/compute-буферы llama.cpp,
+        // Vulkan staging) — разовая аллокация, а не утечка. Атрибутируем её и начинаем окно
+        // тренда заново, иначе 988 MEMORY-GROWTH за 42.8 ч не отличают ступень от утечки.
+        var ai = AiInferenceTelemetry.GetSnapshot();
+        var firstInference = ai.FirstFinishedUtc;
+        if (firstInference.HasValue && _baselineResetForFirstInferenceUtc != firstInference)
+        {
+            var before = _lastWorkingSetMb > 0 ? _lastWorkingSetMb : workingSetMb;
+            lock (_sampleLock)
+            {
+                _memorySamples.Clear();
+                _baselineWorkingSetMb = workingSetMb;
+            }
+            _baselineResetForFirstInferenceUtc = firstInference;
+            TradeLog.Info("MEMORY-STEP-ATTRIBUTION", null,
+                $"ws_before_mb={LogOptions.N(before, "F1")} ws_after_mb={LogOptions.N(workingSetMb, "F1")} " +
+                $"step_mb={LogOptions.N(workingSetMb - before, "F1")} gc_heap_step_mb={LogOptions.N(heapMb - _lastHeapMb, "F1")} " +
+                $"private_step_mb={LogOptions.N(privateMb - _lastPrivateMb, "F1")} inference_total={ai.Total} " +
+                $"inference_cancelled={ai.Cancelled} reason=first-inference — ожидаемая ступень: веса + KV ctx + " +
+                "compute/staging-буферы; плато после неё нормально, тренд считается от нового baseline");
+            TradeLog.Info("MEMORY-BASELINE-RESET", null,
+                $"ws_baseline_mb={LogOptions.N(workingSetMb, "F1")} reason=first-inference-complete — окно тренда памяти начато заново");
+        }
+
         double trendMbPerHour;
         lock (_sampleLock)
         {
@@ -148,7 +177,7 @@ public sealed class ResourceHeartbeatService : IDisposable
             "gc_gen0={Gen0} gc_gen1={Gen1} gc_gen2={Gen2} vram_total_mb={VramTotal} vram_free_mb={VramFree} " +
             "engine_running={Running} loop_iterations={Iterations} loop_age_s={LoopAge} loop_last_ms={LoopLast} loop_max_ms={LoopMax} " +
             "inference_samples={Samples} inference_p50_ms={P50} inference_p90_ms={P90} inference_p99_ms={P99} inference_max_ms={InfMax} " +
-            "execution_queue_depth={Queue} model_warmup_active={WarmupActive} model_warmup_grace={WarmupGrace} build={Build}",
+            "execution_queue_depth={Queue} model_warmup_active={WarmupActive} model_warmup_grace={WarmupGrace} build={Build} inference_total={InfTotal} inference_cancelled={InfCancelled} inference_cancelled_p90_ms={InfCancelP90} inference_queue_max_ms={QueueMax} first_inference_age_s={FirstInfAge}",
             LogOptions.N(uptime.TotalSeconds), LogOptions.N(workingSetMb, "F1"), LogOptions.N(privateMb, "F1"),
             LogOptions.N(heapMb, "F1"), LogOptions.N(_baselineWorkingSetMb, "F1"), LogOptions.N(trendMbPerHour, "F1"),
             process.HandleCount, process.Threads.Count,
@@ -159,11 +188,17 @@ public sealed class ResourceHeartbeatService : IDisposable
             LogOptions.N(_metrics.LastLoopDurationMs), LogOptions.N(_metrics.MaxLoopDurationMs),
             latency.Samples, LogOptions.N(latency.P50), LogOptions.N(latency.P90),
             LogOptions.N(latency.P99), LogOptions.N(latency.Max),
-            _metrics.ExecutionQueueDepth, warmupActive, inWarmupGrace, BuildInfo.Hash);
+            _metrics.ExecutionQueueDepth, warmupActive, inWarmupGrace, BuildInfo.Hash,
+            ai.Total, ai.Cancelled, LogOptions.N(ai.CancelledP90Ms), LogOptions.N(ai.QueueMaxMs),
+            firstInference.HasValue ? LogOptions.N((now - firstInference.Value).TotalSeconds, "F0") : "-");
 
         CheckLoopLiveness(loopAge, suppressWarmupAlerts);
         CheckMemoryTrend(trendMbPerHour, workingSetMb, suppressWarmupAlerts);
         CheckInferenceLatency(latency);
+
+        _lastWorkingSetMb = workingSetMb;
+        _lastHeapMb = heapMb;
+        _lastPrivateMb = privateMb;
     }
 
     private void CheckLoopLiveness(double? loopAgeSeconds, bool suppressWarmupAlerts)
@@ -199,10 +234,13 @@ public sealed class ResourceHeartbeatService : IDisposable
         // Warmup-fix: скачок baseline при загрузке модели — не утечка; алерт только после grace.
         if (suppressWarmupAlerts) return;
 
+        // Blocker 11: дедуп по СТРУКТУРНОМУ состоянию (фаза + ступень порога), а не по строке
+        // с точными цифрами: иначе payload менялся каждый heartbeat и алерт не дедуплицировался.
         Alert("MEMORY-GROWTH", "memory-growth",
             $"working_set={LogOptions.N(workingSetMb, "F1")}MB тренд={LogOptions.N(trendMbPerHour, "F1")}MB/ч " +
             $"порог={limit}MB/ч — soak требует плоского тренда памяти",
-            error: false);
+            error: false,
+            structuralPayload: MemoryAlertPayload(trendMbPerHour, limit, _baselineResetForFirstInferenceUtc.HasValue));
     }
 
     private void CheckInferenceLatency(MetricsCollector.LatencyPercentiles latency)
@@ -216,10 +254,22 @@ public sealed class ResourceHeartbeatService : IDisposable
             error: false);
     }
 
-    /// <summary>Один алерт на ступень эскалации: лог + Telegram, без повторов каждый heartbeat.</summary>
-    private void Alert(string code, string key, string detail, bool error)
+    /// <summary>
+    /// Blocker 11: структурный payload алерта памяти — фаза (до/после первого инференса) и
+    /// ступень порога. Меняется только при реальном изменении состояния, поэтому LogGate
+    /// дедуплицирует повторы с эскалацией вместо алерта каждый heartbeat.
+    /// </summary>
+    internal static string MemoryAlertPayload(double trendMbPerHour, double limitMbPerHour, bool afterFirstInference)
     {
-        if (!LogGate.PassAlert(key, code + "|" + detail, out var repeats, out var escalation)) return;
+        var bucket = limitMbPerHour > 0 ? (int)Math.Floor(trendMbPerHour / limitMbPerHour) : 0;
+        return "memory-growth|phase=" + (afterFirstInference ? "post-first-inference" : "pre-first-inference")
+               + "|trend_bucket=" + bucket.ToString(CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>Один алерт на ступень эскалации: лог + Telegram, без повторов каждый heartbeat.</summary>
+    private void Alert(string code, string key, string detail, bool error, string? structuralPayload = null)
+    {
+        if (!LogGate.PassAlert(key, structuralPayload ?? (code + "|" + detail), out var repeats, out var escalation)) return;
 
         var payload = detail + (repeats > 0 ? $" repeats={repeats.ToString(CultureInfo.InvariantCulture)}" : string.Empty)
                       + (escalation > 0 ? $" escalation={escalation.ToString(CultureInfo.InvariantCulture)}" : string.Empty);
