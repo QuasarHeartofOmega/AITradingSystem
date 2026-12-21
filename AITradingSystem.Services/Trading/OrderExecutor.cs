@@ -600,7 +600,10 @@ public sealed class OrderExecutor : IOrderExecutor, IDisposable
         }
         catch (BinanceApiException ex) when (ex.IsOrderFilterFailure)
         {
-            position.MarkDustForManualReview(position.Quantity, ex.ApiMessage);
+            // Blocker 10: в dust-review уходит РЕАЛЬНЫЙ остаток на бирже, а не весь объём позиции
+            // (07.12: dust=1399.4873 при остатке 0.099 → exit+dust > entry → вечный evidence-gap).
+            var residual = await ResolveDustResidualAsync(position, ct);
+            position.MarkDustForManualReview(residual, ex.ApiMessage);
             _metrics?.RecordDustClose(rejected: true);
             TradeLog.Rejected(position.Symbol, "close-filter",
                 $"биржа отклонила ордер по фильтрам ({ex.ApiMessage}); автоматические повторы остановлены, нужен ручной аудит", ex);
@@ -629,6 +632,36 @@ public sealed class OrderExecutor : IOrderExecutor, IDisposable
                 _metrics?.RecordDustClose(rejected: true);
             TradeLog.Rejected(position.Symbol, "close", ex.Message, ex);
             return null;
+        }
+    }
+
+    /// <summary>
+    /// Blocker 10: фактический dust-остаток = min(объём позиции, free-баланс базового актива).
+    /// Отказ по фильтрам означает «остаток ниже stepSize/minQty/minNotional», а не «вся позиция — пыль».
+    /// Баланс недоступен → консервативно объём позиции (поведение до фикса).
+    /// </summary>
+    private async Task<decimal> ResolveDustResidualAsync(Position position, CancellationToken ct)
+    {
+        if (_tradingConfig.PaperTradingMode) return position.Quantity;
+        var quote = _tradingConfig.QuoteAssets.FirstOrDefault(q => position.Symbol.EndsWith(q, StringComparison.OrdinalIgnoreCase));
+        if (string.IsNullOrEmpty(quote)) return position.Quantity;
+        var baseAsset = position.Symbol[..^quote.Length];
+        try
+        {
+            var balance = await _binanceClient.GetAccountBalanceAsync(ct);
+            var free = balance.Assets.TryGetValue(baseAsset, out var asset) ? asset.Free : position.Quantity;
+            var residual = Math.Max(0m, Math.Min(position.Quantity, free));
+            if (residual < position.Quantity)
+                TradeLog.Decision(position.Symbol, "DUST-RESIDUAL-RESOLVED",
+                    $"local_qty={LogOptions.N(position.Quantity)} exchange_free={LogOptions.N(free)} dust={LogOptions.N(residual)} " +
+                    "— dust-review по фактическому остатку, не по всему объёму позиции");
+            return residual;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "dust residual resolution failed for {Symbol}", position.Symbol);
+            return position.Quantity;
         }
     }
 

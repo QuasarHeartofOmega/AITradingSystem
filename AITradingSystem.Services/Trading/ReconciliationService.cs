@@ -400,12 +400,16 @@ public sealed class ReconciliationService : IAsyncDisposable
             foreach (var finding in report.Findings)
                 TradeLog.ReconFinding(finding);
 
-            await RemediateAsync(positionsSnapshot, openOrders, openLists, ct, activeEntries);
+            await RemediateAsync(positionsSnapshot, openOrders, openLists, ct, activeEntries,
+                journalIntents, knownBotClientIds, knownBotOrderIds);
             foreach (var pending in _executionQueue.UnresolvedIntents)
                 FlagUnresolvedState($"execution-intents:{pending.Symbol}:{pending.ClientOrderId}");
             if (_e1 != null)
             {
                 await _e1.ReconcileAsync(ct);
+                // Blocker 10: entry-evidence-gap задуман только для ЖИВЫХ позиций; закрытый lifecycle
+                // не имеет права держать вечный entry-freeze (лог 07.12: 5.2 ч после terminal close).
+                _e1.PruneEntryEvidenceGaps(id => _positions.GetPositionById(id) != null);
                 // Phase 1.5: журнал не догнал биржевые факты — входы запрещены, но закрытие/защита работают.
                 if (_e1.EvidencePendingCount > 0 && _config.EvidenceFailureFreezesEntries)
                 {
@@ -561,13 +565,70 @@ public sealed class ReconciliationService : IAsyncDisposable
         IEnumerable<string>? knownBotClientOrderIds = null, IEnumerable<long>? knownBotOrderIds = null) =>
         BotOrderIdentity.IsBotOrder(order.ClientOrderId, order.BinanceOrderId, knownBotClientOrderIds, knownBotOrderIds);
 
+    private static bool HasActiveEntry(IEnumerable<ActiveEntryIntent> entries, string clientOrderId) =>
+        entries.Any(x => x.ClientOrderId.Equals(clientOrderId, StringComparison.OrdinalIgnoreCase)
+                         && !x.IsTerminal && !x.LifecycleCompleted);
+
+    /// <summary>
+    /// Blocker 10: bounded retry подтверждения ордера по origClientOrderId.
+    /// null = биржа не знает ключ после всех попыток (приговор намерению — только вне submit-grace).
+    /// </summary>
+    private async Task<Order?> TryConfirmOrderAsync(string symbol, string clientOrderId, CancellationToken ct)
+    {
+        var attempts = Math.Max(1, _config.ReconciliationIntentConfirmAttempts);
+        var delay = Math.Max(0, _config.ReconciliationIntentConfirmRetryMs);
+        for (var attempt = 1; attempt <= attempts; attempt++)
+        {
+            try { return await _rest.GetOrderAsync(symbol, clientOrderId, ct); }
+            catch (BinanceApiException ex) when (ex.IsUnknownOrderOrList)
+            {
+                if (attempt == attempts) return null;
+                if (delay > 0) await Task.Delay(delay, ct);
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Blocker 10: объём подхвата — sellable (free-баланс базового актива), а не полный fill.
+    /// Лог 07.12 XRP: RECON-ADOPT qty=1401 вместо sellable 1399.599.
+    /// </summary>
+    private async Task<decimal> ResolveAdoptQuantityAsync(Order order, CancellationToken ct)
+    {
+        var filled = order.ExecutedQuantity;
+        if (filled <= 0m) return 0m;
+        var quote = _config.QuoteAssets.FirstOrDefault(q => order.Symbol.EndsWith(q, StringComparison.OrdinalIgnoreCase));
+        if (string.IsNullOrEmpty(quote)) return filled;
+        var baseAsset = order.Symbol[..^quote.Length];
+        try
+        {
+            var balance = await _rest.GetAccountBalanceAsync(ct);
+            var free = balance.Assets.TryGetValue(baseAsset, out var asset) ? asset.Free : filled;
+            var sellable = Math.Max(0m, Math.Min(filled, free));
+            if (sellable < filled)
+                TradeLog.Warn("RECON-ADOPT-SELLABLE", order.Symbol,
+                    $"filled={LogOptions.N(filled)} exchange_free={LogOptions.N(free)} adopt_qty={LogOptions.N(sellable)} " +
+                    "— подхват ограничен sellable, полный fill включает заблокированный/комиссионный объём");
+            return sellable;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "adopt sellable resolution failed for {Symbol}", order.Symbol);
+            return filled;
+        }
+    }
+
     /// <summary>Применение филлов, подхват сирот, снятие сиротских ордеров бота.</summary>
     private async Task RemediateAsync(
         IReadOnlyList<Position> positions,
         IReadOnlyList<Order> openOrders,
         IReadOnlyList<ProtectiveOrderList> openLists,
         CancellationToken ct,
-        IReadOnlyList<ActiveEntryIntent> activeEntries)
+        IReadOnlyList<ActiveEntryIntent> activeEntries,
+        IReadOnlyList<ExecutionIntent>? journalIntents = null,
+        IEnumerable<string>? knownBotClientOrderIds = null,
+        IEnumerable<long>? knownBotOrderIds = null)
     {
         if (_applyExchangeFill is null || _adoptOrphanPosition is null)
         {
@@ -646,7 +707,7 @@ public sealed class ReconciliationService : IAsyncDisposable
         }
 
         // 2. Журнал намерений: филлы, случившиеся пока процесс был мёртв.
-        var intents = await _journal.LoadAsync(ct);
+        var intents = journalIntents ?? await _journal.LoadAsync(ct);
         foreach (var intent in intents)
         {
             if (ct.IsCancellationRequested) break;
@@ -666,19 +727,33 @@ public sealed class ReconciliationService : IAsyncDisposable
                         }
                         catch (BinanceApiException ex) when (ex.IsUnknownOrderOrList)
                         {
-                            await _executionQueue.MarkRecoveredIntentAsync(intent, accepted: false,
-                                "exchange does not know listClientOrderId", ct);
+                            // Blocker 10: связка ещё ставится — «биржа не знает ключ» не доказательство потери.
+                            if (EntrySubmitPolicy.ShouldWaitForSubmit(intent.CreatedAtUtc, intent.UpdatedAtUtc, DateTime.UtcNow,
+                                    _config.ReconciliationIntentSubmitGraceSeconds, HasActiveEntry(activeEntries, intent.ClientOrderId)))
+                                TradeLog.Decision(intent.Symbol, "EXEC-INTENT-SUBMIT-PENDING",
+                                    $"{intent.ClientOrderId}: listClientOrderId ещё не известен бирже, submit в окне grace — намерение сохранено");
+                            else
+                                await _executionQueue.MarkRecoveredIntentAsync(intent, accepted: false,
+                                    "exchange does not know listClientOrderId", ct);
                         }
                     }
                     else
                     {
-                        try
+                        // Blocker 10: bounded retry вместо мгновенного EXEC-INTENT-NOT-FOUND.
+                        var confirmed = await TryConfirmOrderAsync(intent.Symbol, intent.ClientOrderId, ct);
+                        if (confirmed != null)
                         {
-                            var order = await _rest.GetOrderAsync(intent.Symbol, intent.ClientOrderId, ct);
                             await _executionQueue.MarkRecoveredIntentAsync(intent, accepted: true,
-                                $"order status={order.Status} filled={order.ExecutedQuantity}", ct);
+                                $"order status={confirmed.Status} filled={confirmed.ExecutedQuantity}", ct);
                         }
-                        catch (BinanceApiException ex) when (ex.IsUnknownOrderOrList)
+                        else if (EntrySubmitPolicy.ShouldWaitForSubmit(intent.CreatedAtUtc, intent.UpdatedAtUtc, DateTime.UtcNow,
+                                     _config.ReconciliationIntentSubmitGraceSeconds, HasActiveEntry(activeEntries, intent.ClientOrderId)))
+                        {
+                            TradeLog.Decision(intent.Symbol, "EXEC-INTENT-SUBMIT-PENDING",
+                                $"{intent.ClientOrderId}: биржа ещё не знает origClientOrderId, submit не подтверждён " +
+                                $"(grace={_config.ReconciliationIntentSubmitGraceSeconds}s attempts={_config.ReconciliationIntentConfirmAttempts}) — намерение НЕ объявлено потерянным");
+                        }
+                        else
                         {
                             await _executionQueue.MarkRecoveredIntentAsync(intent, accepted: false,
                                 "exchange does not know origClientOrderId", ct);
@@ -701,16 +776,31 @@ public sealed class ReconciliationService : IAsyncDisposable
                     && !x.IsTerminal && !x.LifecycleCompleted)) continue;
                 if (!_config.ReconciliationAdoptOrphanPositions) continue;
                 if (_positions.GetPositionBySymbol(intent.Symbol) != null) continue;
+                // Blocker 10: guard гонки по СИМВОЛУ (вторая попытка входа = новый clientOrderId).
+                if (EntrySubmitPolicy.IsEntryInFlight(intent.Symbol, intent.UpdatedAtUtc, DateTime.UtcNow,
+                        _config.ReconciliationEntryAdoptGuardSeconds, activeEntries))
+                {
+                    TradeLog.Decision(intent.Symbol, "RECON-ADOPT-GUARDED",
+                        $"{intent.ClientOrderId}: entry текущего процесса в работе (guard={_config.ReconciliationEntryAdoptGuardSeconds}s) — подхват сироты запрещён");
+                    continue;
+                }
                 try
                 {
                     var order = await _rest.GetOrderAsync(intent.Symbol, intent.ClientOrderId, ct);
                     if (order.ExecutedQuantity <= 0) continue;
+                    var adoptQty = await ResolveAdoptQuantityAsync(order, ct);
+                    if (adoptQty <= 0m)
+                    {
+                        TradeLog.Warn("RECON-ADOPT-EMPTY", intent.Symbol,
+                            $"lifecycle={intent.ClientOrderId} fill={LogOptions.N(order.ExecutedQuantity)} sellable=0 — объём не подтверждён free-балансом");
+                        continue;
+                    }
                     var orphan = new Position
                     {
                         Symbol = order.Symbol,
                         Side = order.Side,
-                        Quantity = order.ExecutedQuantity,
-                        LifetimeBoughtQuantity = order.ExecutedQuantity,
+                        Quantity = adoptQty,
+                        LifetimeBoughtQuantity = adoptQty,
                         EntryPrice = order.AverageFillPrice ?? order.Price,
                         CurrentPrice = order.AverageFillPrice ?? order.Price,
                         OpenedAt = order.CreatedAt,
@@ -801,19 +891,37 @@ public sealed class ReconciliationService : IAsyncDisposable
                 if (_config.ReconciliationAdoptOrphanPositions &&
                     isEntry && entryAction == EntryReconciliationAction.CancelOrphan &&
                     order.ExecutedQuantity > 0 &&
-                    _positions.GetPositionBySymbol(order.Symbol) is null)
+                    _positions.GetPositionBySymbol(order.Symbol) is null &&
+                    !EntrySubmitPolicy.IsEntryInFlight(order.Symbol, order.CreatedAt, DateTime.UtcNow,
+                        _config.ReconciliationEntryAdoptGuardSeconds, activeEntries))
                 {
+                    var adoptQty = await ResolveAdoptQuantityAsync(order, ct);
+                    if (adoptQty <= 0m)
+                    {
+                        TradeLog.Warn("RECON-ADOPT-EMPTY", order.Symbol,
+                            $"order={order.ClientOrderId} fill={LogOptions.N(order.ExecutedQuantity)} sellable=0 — подхват пропущен");
+                        continue;
+                    }
+                    // Blocker 10: identity lifecycle берём из намерения и здесь — иначе подхват
+                    // из открытого ордера терял E1DecisionId/E1EntryIntentId.
+                    var intent = intents.FirstOrDefault(i =>
+                        i.ClientOrderId.Equals(order.ClientOrderId, StringComparison.OrdinalIgnoreCase));
                     var orphan = new Position
                     {
                         Symbol = order.Symbol,
                         Side = order.Side,
-                        Quantity = order.ExecutedQuantity,
-                        LifetimeBoughtQuantity = order.ExecutedQuantity,
+                        Quantity = adoptQty,
+                        LifetimeBoughtQuantity = adoptQty,
                         EntryPrice = order.AverageFillPrice ?? order.Price,
                         CurrentPrice = order.AverageFillPrice ?? order.Price,
                         OpenedAt = order.CreatedAt,
                         OpeningOrderId = order.ClientOrderId,
-                        EntryCommission = order.Commission
+                        EntryCommission = order.Commission,
+                        E1DecisionId = intent?.DecisionId ?? string.Empty,
+                        E1EntryIntentId = intent?.EntryIntentId ?? string.Empty,
+                        Id = !string.IsNullOrWhiteSpace(intent?.PositionId) ? intent!.PositionId!
+                            : !string.IsNullOrWhiteSpace(intent?.EntryIntentId) ? intent!.EntryIntentId!
+                            : Guid.NewGuid().ToString("N")
                     };
                     await _adoptOrphanPosition(orphan, ct);
                     _metrics.RecordOrphanPositionAdopted();

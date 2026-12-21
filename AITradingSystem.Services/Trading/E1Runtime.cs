@@ -840,9 +840,16 @@ public sealed class E1Runtime
         // evidence, а не oversell. Запись остаётся Unresolved c явной причиной.
         // Пока ничего не вышло, отсутствие entry-филлов — это нормальное открытое состояние,
         // а не дефект evidence. Флаг ставится только когда наблюдаемый выход не обеспечен входом.
-        var exitObserved = exitQty > 0m || p.DustExchangeQuantity > 0m;
-        var entryIncomplete = exitObserved && (entryQty <= 0m || exitQty + p.DustExchangeQuantity > entryQty);
-        var closed = !entryIncomplete && entryQty > 0 && exitQty + p.DustExchangeQuantity == entryQty;
+        // Blocker 10: dust — остаток подтверждённого входа, а не весь объём позиции.
+        // Инвариант 0 ≤ dust ≤ entry − exit снимает «dust ≈ exit» (07.12: 1399.4873 vs 0.099).
+        var dust = DustPolicy.ResolveDustQuantity(entryQty, exitQty, p.DustExchangeQuantity);
+        if (dust != p.DustExchangeQuantity)
+            TradeLog.Warn("E1-DUST-CLAMPED", p.Symbol,
+                $"lifecycle={p.Id} reported_dust={LogOptions.N(p.DustExchangeQuantity)} entry_qty={LogOptions.N(entryQty)} " +
+                $"exit_qty={LogOptions.N(exitQty)} dust={LogOptions.N(dust)} — dust приведён к непроданному остатку входа");
+        var exitObserved = exitQty > 0m || dust > 0m;
+        var entryIncomplete = exitObserved && (entryQty <= 0m || exitQty + dust > entryQty);
+        var closed = !entryIncomplete && entryQty > 0 && exitQty + dust == entryQty;
         var gross = !entryIncomplete && avgEntry.HasValue && avgExit.HasValue && exitQty > 0
             ? (p.Side == OrderSide.Buy ? avgExit.Value - avgEntry.Value : avgEntry.Value - avgExit.Value) * exitQty
             : (decimal?)null;
@@ -854,8 +861,8 @@ public sealed class E1Runtime
         TrackEntryEvidence(p.Id, entryIncomplete);
         if (entryIncomplete && exitQty > 0m)
             AlertEntryEvidenceOnce(p.Id, p.Symbol,
-                $"{entryQty}|{exitQty}|{p.DustExchangeQuantity}|{reason}|{p.EntryBasis}",
-                $"lifecycle={p.Id} entry_qty={LogOptions.N(entryQty)} exit_qty={LogOptions.N(exitQty)} dust={LogOptions.N(p.DustExchangeQuantity)} basis={p.EntryBasis} " +
+                $"{entryQty}|{exitQty}|{dust}|{reason}|{p.EntryBasis}",
+                $"lifecycle={p.Id} entry_qty={LogOptions.N(entryQty)} exit_qty={LogOptions.N(exitQty)} dust={LogOptions.N(dust)} basis={p.EntryBasis} " +
                 "— вход не подтверждён биржевой историей; outcome остаётся unresolved, net R не публикуется");
 
         await RecordOutcomeAsync(new OutcomeLedgerRecord
@@ -869,7 +876,7 @@ public sealed class E1Runtime
             Side = p.Side, EntryBasis = string.IsNullOrWhiteSpace(p.EntryBasis) ? p.ConfidenceSource : p.EntryBasis,
             EntryEvidenceIncomplete = entryIncomplete,
             RequestedQuantity = entryQty, RoundedQuantity = entryQty,
-            EntryQuantity = entryQty, ExitQuantity = exitQty, DustQuantity = p.DustExchangeQuantity,
+            EntryQuantity = entryQty, ExitQuantity = exitQty, DustQuantity = dust,
             AverageEntryPrice = avgEntry, AverageExitPrice = avgExit,
             InitialStopLoss = p.InitialStopLoss, InitialRiskQuote = risk > 0 ? risk : null,
             RealizedGrossQuote = gross, RealizedFeesQuote = fees, RealizedNetQuote = net,
@@ -900,6 +907,8 @@ public sealed class E1Runtime
         var exit = linked.Where(f => f.Role != FillRole.Entry).ToList();
         var entryQty = entry.Sum(f => f.Quantity);
         var exitQty = exit.Sum(f => f.Quantity);
+        // Blocker 10: dust из прежней записи не может превышать непроданный остаток входа.
+        dust = DustPolicy.ResolveDustQuantity(entryQty, exitQty, dust);
         if (entryQty <= 0)
         {
             var intent = (await _journal.LoadAsync(ct)).FirstOrDefault(i => i.EntryIntentId == current.EntryIntentId);
@@ -1117,6 +1126,30 @@ public sealed class E1Runtime
         if (string.IsNullOrWhiteSpace(lifecycleId)) return;
         if (incomplete) _entryEvidenceGaps[lifecycleId] = 0;
         else _entryEvidenceGaps.TryRemove(lifecycleId, out _);
+    }
+
+    /// <summary>
+    /// Blocker 10: entry-evidence-gap — состояние ЖИВОГО lifecycle. Закрытые/исчезнувшие lifecycle
+    /// не должны держать entry-freeze вечно (07.12: EXECUTION-STATE-BLOCKED e1:entry-evidence-gap
+    /// жил 5.2 ч после terminal close). Операторский путь снятия — manual-entry/archive.
+    /// </summary>
+    public int PruneEntryEvidenceGaps(Func<string, bool> isLive)
+    {
+        if (isLive is null) return 0;
+        var removed = 0;
+        foreach (var id in _entryEvidenceGaps.Keys.ToArray())
+        {
+            bool live;
+            try { live = isLive(id); }
+            catch { live = true; }
+            if (live) continue;
+            if (_entryEvidenceGaps.TryRemove(id, out _)) removed++;
+        }
+        if (removed > 0)
+            TradeLog.Info("E1-ENTRY-GAP-PRUNED", null,
+                $"pruned={removed} remaining={_entryEvidenceGaps.Count} — lifecycle больше не жив: " +
+                "entry-evidence-gap снят, вечный entry-freeze запрещён (unresolved остаётся в ledger)");
+        return removed;
     }
 
     /// <summary>
