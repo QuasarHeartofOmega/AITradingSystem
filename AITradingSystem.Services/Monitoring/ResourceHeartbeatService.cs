@@ -258,8 +258,10 @@ public sealed class ResourceHeartbeatService : IDisposable
     /// Blocker 11: структурный payload алерта памяти — фаза (до/после первого инференса) и
     /// ступень порога. Меняется только при реальном изменении состояния, поэтому LogGate
     /// дедуплицирует повторы с эскалацией вместо алерта каждый heartbeat.
+    /// Публичный чистый хелпер: контракт дедупликации проверяется юнит-тестом
+    /// (в сборке Services нет InternalsVisibleTo для тестового проекта).
     /// </summary>
-    internal static string MemoryAlertPayload(double trendMbPerHour, double limitMbPerHour, bool afterFirstInference)
+    public static string MemoryAlertPayload(double trendMbPerHour, double limitMbPerHour, bool afterFirstInference)
     {
         var bucket = limitMbPerHour > 0 ? (int)Math.Floor(trendMbPerHour / limitMbPerHour) : 0;
         return "memory-growth|phase=" + (afterFirstInference ? "post-first-inference" : "pre-first-inference")
