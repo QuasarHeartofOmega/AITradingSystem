@@ -405,6 +405,59 @@ public sealed class MetricsCollector : IRestRateLimitMetrics
         }
     }
 
+    // Phase 8.1: метрики жизненного цикла post-only по SUBMITTED INTENTS (не по AI-сигналам).
+    public long PostOnlySubmitted { get; private set; }
+    public long PostOnlyFilled { get; private set; }
+    public long PostOnlyCancelled { get; private set; }
+    public long PostOnlyExpired { get; private set; }
+    private readonly Queue<double> _timeToFillMs = new();
+    private decimal _postOnlyFilledQty;
+    private decimal _postOnlyRequestedQty;
+
+    public void RecordPostOnlySubmitted(decimal requestedQuantity = 0m)
+    {
+        lock (_lock)
+        {
+            PostOnlySubmitted++;
+            _postOnlyRequestedQty += Math.Max(0m, requestedQuantity);
+        }
+    }
+
+    public void RecordPostOnlyFilled(double timeToFillMs, decimal filledQuantity)
+    {
+        lock (_lock)
+        {
+            PostOnlyFilled++;
+            _postOnlyFilledQty += Math.Max(0m, filledQuantity);
+            _timeToFillMs.Enqueue(Math.Max(0d, timeToFillMs));
+            while (_timeToFillMs.Count > 512) _timeToFillMs.Dequeue();
+        }
+    }
+
+    public void RecordPostOnlyCancelled() { lock (_lock) { PostOnlyCancelled++; } }
+    public void RecordPostOnlyExpired() { lock (_lock) { PostOnlyExpired++; } }
+
+    /// <summary>fill_ratio по объёму, доли reject/cancel/expired по submitted intents.</summary>
+    public (double FillRatio, double RejectRate, double CancelRate, double ExpiredRate) GetPostOnlyRates()
+    {
+        lock (_lock)
+        {
+            var n = PostOnlySubmitted > 0 ? (double)PostOnlySubmitted : 1d;
+            var ratio = _postOnlyRequestedQty > 0m ? (double)(_postOnlyFilledQty / _postOnlyRequestedQty) : 0d;
+            return (ratio, PostOnlyRejections / n, PostOnlyCancelled / n, PostOnlyExpired / n);
+        }
+    }
+
+    /// <summary>time_to_fill p50/p90 по окну 512 исполнений, мс.</summary>
+    public (int Samples, double P50Ms, double P90Ms) GetTimeToFill()
+    {
+        double[] arr;
+        lock (_lock) { arr = _timeToFillMs.ToArray(); }
+        if (arr.Length == 0) return (0, 0, 0);
+        Array.Sort(arr);
+        return (arr.Length, Percentile(arr, 0.50), Percentile(arr, 0.90));
+    }
+
     /// <summary>P1.3: аудиты отмены неисполненного остатка — чистые и расхождения.</summary>
     public long CancelAudits { get; private set; }
     public long CancelAuditMismatches { get; private set; }

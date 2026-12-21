@@ -77,6 +77,8 @@ public sealed class OrderExecutor : IOrderExecutor, IDisposable
         _reconciliation = reconciliation;
 
         _ws.OnExecutionReport += OnExecutionReportForFill;
+        // Phase 8.1: свежий стакан для коридора resting-ордера (без REST-веса).
+        _ws.OnOrderBook += OnOrderBookForCorridor;
 
         // P0.3: восстановленные из журнала намерения сверяются с биржей здесь —
         // только исполнитель знает, как забрать ордер/связку по clientOrderId.
@@ -209,6 +211,7 @@ public sealed class OrderExecutor : IOrderExecutor, IDisposable
     public void Dispose()
     {
         _ws.OnExecutionReport -= OnExecutionReportForFill;
+        _ws.OnOrderBook -= OnOrderBookForCorridor;
         foreach (var waiter in _fillWaiters.Values) waiter.TrySetCanceled();
         _fillWaiters.Clear();
     }
@@ -250,6 +253,29 @@ public sealed class OrderExecutor : IOrderExecutor, IDisposable
                 executionPrice = Math.Min(executionPrice, currentOrderBook.BestBid.Value);
             else if (side == OrderSide.Sell && currentOrderBook.BestAsk.HasValue)
                 executionPrice = Math.Max(executionPrice, currentOrderBook.BestAsk.Value);
+        }
+
+        // Phase 8.1: цена maker строго внутри спреда; пересечение лечится reprice, а не отказом.
+        if (!_tradingConfig.UseMarketEntry && currentOrderBook?.BestBid is { } corridorBid && currentOrderBook.BestAsk is { } corridorAsk)
+        {
+            var makerPrice = PostOnlyPolicy.ResolveMakerPrice(side == OrderSide.Buy, executionPrice, corridorBid, corridorAsk, 0m);
+            if (makerPrice.HasValue && makerPrice.Value != executionPrice)
+            {
+                TradeLog.Decision(signal.Symbol, "MAKER-REPRICE",
+                    $"{LogOptions.N(executionPrice)} → {LogOptions.N(makerPrice.Value)} по стакану bid={LogOptions.N(corridorBid)} ask={LogOptions.N(corridorAsk)}");
+                executionPrice = makerPrice.Value;
+            }
+
+            var submission = PostOnlyPolicy.EvaluateSubmission(side == OrderSide.Buy, executionPrice, corridorBid, corridorAsk,
+                _tradingConfig.MakerMaxSpreadBps, _tradingConfig.MakerMaxDriftBps);
+            if (submission is MakerSubmission.WideSpread or MakerSubmission.DriftTooWide)
+            {
+                _metrics?.RecordPostOnlyCancelled();
+                TradeLog.Rejected(signal.Symbol, "post-only-corridor",
+                    $"{submission}: spread_bps={PostOnlyPolicy.SpreadBps(corridorBid, corridorAsk):F1} " +
+                    $"drift_bps={PostOnlyPolicy.DriftBps(executionPrice, corridorBid, corridorAsk):F1} — вход заблокирован коридором");
+                return null;
+            }
         }
 
         // === Фильтры символа: округление до stepSize/tickSize, minQty/minNotional ===
@@ -327,8 +353,18 @@ public sealed class OrderExecutor : IOrderExecutor, IDisposable
             }
             else
             {
-                // Post-only maker не пересекает спред; в paper считаем филл по лимитной цене.
-                paperOrder = CreatePaperOrder(signal.Symbol, side, quantity, quantity,
+                // Phase 8.1: paper моделирует очередь — maker не исполняется мгновенно.
+                var paperFraction = 1m;
+                if (_tradingConfig.PaperMakerQueueModel &&
+                    currentOrderBook?.BestBid is { } paperBid && currentOrderBook.BestAsk is { } paperAsk)
+                {
+                    paperFraction = PostOnlyPolicy.PaperFillFraction(side == OrderSide.Buy, executionPrice,
+                        paperBid, paperAsk, 0m, _tradingConfig.OrderFillTimeoutSeconds, _tradingConfig.OrderFillTimeoutSeconds);
+                    TradeLog.Decision(signal.Symbol, "PAPER-MAKER-QUEUE",
+                        $"fill_fraction={LogOptions.N(paperFraction)} price={LogOptions.N(executionPrice)} bid={LogOptions.N(paperBid)} ask={LogOptions.N(paperAsk)}");
+                }
+                var paperFilled = Math.Round(quantity * paperFraction, 8);
+                paperOrder = CreatePaperOrder(signal.Symbol, side, quantity, paperFilled,
                     executionPrice, postOnly: true, _tradingConfig.PaperCommissionRate);
             }
 
@@ -367,7 +403,16 @@ public sealed class OrderExecutor : IOrderExecutor, IDisposable
             }
 
             // Ждём реального исполнения: лимитный Post-Only ордер может простоять в стакане долго.
+            // Phase 8.1: fill_probability/метрики считаются по SUBMITTED intents, не по AI-сигналам.
+            _metrics?.RecordPostOnlySubmitted(quantity);
+            var fillStopwatch = Stopwatch.StartNew();
             var filled = await WaitForFillAsync(order, ct);
+            if (filled.ExecutedQuantity > 0m)
+                _metrics?.RecordPostOnlyFilled(fillStopwatch.Elapsed.TotalMilliseconds, filled.ExecutedQuantity);
+            else if (filled.Status == OrderStatus.Expired)
+                _metrics?.RecordPostOnlyExpired();
+            else
+                _metrics?.RecordPostOnlyCancelled();
             _executionQueue.ActiveEntries.Complete(order.ClientOrderId);
             return ValidateFilled(filled, signal.Symbol, "limit-entry");
         }
@@ -948,6 +993,14 @@ public sealed class OrderExecutor : IOrderExecutor, IDisposable
     /// Опрос статуса ордера до полного исполнения или таймаута.
     /// По таймауту неисполненный остаток отменяется, исполненная часть возвращается.
     /// </summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, OrderBook> _latestBooks =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private void OnOrderBookForCorridor(OrderBook book)
+    {
+        if (book?.Symbol is { Length: > 0 }) _latestBooks[book.Symbol] = book;
+    }
+
     private async Task<Order> WaitForFillAsync(Order order, CancellationToken ct)
     {
         if (order.Status == OrderStatus.Filled || order.BinanceOrderId <= 0)
@@ -978,6 +1031,25 @@ public sealed class OrderExecutor : IOrderExecutor, IDisposable
                     current = ApplyReport(current, latest);
                     _executionQueue.ActiveEntries.Observe(current.ClientOrderId, current);
                     if (IsTerminalStatus(current.Status)) break;
+                }
+
+                // Phase 8.1: отмена при уходе цены/спреда за коридор, а не только по таймауту.
+                if (_latestBooks.TryGetValue(order.Symbol, out var liveBook) &&
+                    liveBook.BestBid.HasValue && liveBook.BestAsk.HasValue)
+                {
+                    var resting = PostOnlyPolicy.EvaluateResting(current.Side == OrderSide.Buy, current.Price,
+                        liveBook.BestBid.Value, liveBook.BestAsk.Value,
+                        _tradingConfig.MakerMaxSpreadBps, _tradingConfig.MakerMaxDriftBps);
+                    if (resting == MakerResting.Cancel)
+                    {
+                        TradeLog.Warn("ORDER-CORRIDOR-CANCEL", order.Symbol,
+                            $"price={LogOptions.N(current.Price)} bid={LogOptions.N(liveBook.BestBid.Value)} ask={LogOptions.N(liveBook.BestAsk.Value)} " +
+                            $"spread_bps={PostOnlyPolicy.SpreadBps(liveBook.BestBid.Value, liveBook.BestAsk.Value):F1} — коридор пройден, maker отменяется");
+                        _metrics?.RecordPostOnlyCancelled();
+                        try { await _binanceClient.CancelOrderAsync(current.Symbol, current.BinanceOrderId, ct); }
+                        catch (Exception ex) { _logger.LogWarning(ex, "corridor cancel failed for {Symbol}", order.Symbol); }
+                        break;
+                    }
                 }
 
                 var remaining = timeout - sw.Elapsed;
