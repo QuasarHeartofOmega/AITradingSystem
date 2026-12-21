@@ -45,6 +45,34 @@ public sealed class AIConfig
     /// </summary>
     public int VetoBudgetSeconds { get; set; } = 10;
 
+    /// <summary>
+    /// Phase 7 (шаг 23): бюджет veto подстраивается под ФАКТИЧЕСКУЮ latency инференса
+    /// (p90/max по окну, включая отменённые вызовы). Бюджет 10 с при генерации ≫10 с
+    /// платит полную ресурсную цену за гарантированно нулевую пользу (логи 06–07.12: 6/6 cancelled).
+    /// </summary>
+    public bool BudgetAutoTune { get; set; } = true;
+
+    /// <summary>Phase 7: множитель запаса к наблюдаемой latency при автоподстройке бюджета.</summary>
+    public double BudgetSafetyFactor { get; set; } = 1.3;
+
+    /// <summary>Phase 7: потолок автобюджета, секунды (защита от бесконечного ожидания).</summary>
+    public int BudgetMaxSeconds { get; set; } = 120;
+
+    /// <summary>
+    /// Phase 7.1: роль на слабом железе (legacy AMD/Polaris, CPU), когда польза Shadow не измерена.
+    /// Off = модель не грузится: цена не платится за нулевую пользу.
+    /// </summary>
+    public string WeakHardwareRole { get; set; } = "Off";
+
+    /// <summary>
+    /// Phase 7.1: периодический shadow-прогон на закрытой свече ВНЕ entry-пути, минуты.
+    /// 0 = выключен. Нужен, когда кандидатов нет сутками и пользу пассивно не измерить.
+    /// </summary>
+    public int ShadowProbeMinutes { get; set; } = 0;
+
+    /// <summary>Phase 7.1: период отчёта «цена/польза Shadow», минуты (0 = только по запросу).</summary>
+    public int UtilityReportMinutes { get; set; } = 30;
+
     /// <summary>P0.5: эффективная роль с учётом Enabled.</summary>
     public AiRole ResolvedRole => !Enabled
         ? AiRole.Off
