@@ -147,6 +147,26 @@ public sealed class ResourceHeartbeatService : IDisposable
                 "compute/staging-буферы; плато после неё нормально, тренд считается от нового baseline");
             TradeLog.Info("MEMORY-BASELINE-RESET", null,
                 $"ws_baseline_mb={LogOptions.N(workingSetMb, "F1")} reason=first-inference-complete — окно тренда памяти начато заново");
+
+            // Blocker 11 (шаг 21): сверка наблюдаемой ступени с ожиданием из GGUF-метаданных.
+            // Веса уже резидентны после прогрева, поэтому ожидаем KV + compute; всё сверх —
+            // неатрибутированный остаток (нативные арены llama.cpp / Vulkan staging).
+            var expectation = AiInferenceTelemetry.GetMemoryExpectation();
+            if (expectation.HasValue)
+            {
+                var e = expectation.Value;
+                var attribution = AiInferenceTelemetry.ComputeAttribution(e.ExpectedInferenceStepMb, workingSetMb - before);
+                TradeLog.Info("MEMORY-ATTRIBUTION", null,
+                    $"{attribution.Summary()} weights_mb={LogOptions.N(e.WeightsMb, "F1")} kv_mb={LogOptions.N(e.KvMb, "F1")} " +
+                    $"compute_mb={LogOptions.N(e.ComputeMb, "F1")} expected_total_mb={LogOptions.N(e.ExpectedTotalMb, "F1")} " +
+                    $"ctx={e.Ctx} batch={e.Batch} kv_type={e.KvType} fa={e.FlashAttention} — неатрибутированный остаток " +
+                    "вне управляемой кучи: нативные арены llama.cpp / Vulkan staging (кандидат на прямую инструментацию)");
+            }
+            else
+            {
+                TradeLog.Warn("MEMORY-ATTRIBUTION", null,
+                    "ожидание плато не опубликовано (GGUF-метаданные недоступны) — ступень не атрибутирована");
+            }
         }
 
         double trendMbPerHour;
