@@ -410,6 +410,9 @@ public sealed class ReconciliationService : IAsyncDisposable
                 // Blocker 10: entry-evidence-gap задуман только для ЖИВЫХ позиций; закрытый lifecycle
                 // не имеет права держать вечный entry-freeze (лог 07.12: 5.2 ч после terminal close).
                 _e1.PruneEntryEvidenceGaps(id => _positions.GetPositionById(id) != null);
+                // Blocker 10 (шаг 20): уже созданные фантомные lifecycle из своих ордеров
+                // замыкаются автоматически — e1_unresolved не должен висеть из-за старой ошибки.
+                await _e1.ReclassifyOwnOrderPhantomsAsync(_botOrderIdsProvider, ct);
                 // Phase 1.5: журнал не догнал биржевые факты — входы запрещены, но закрытие/защита работают.
                 if (_e1.EvidencePendingCount > 0 && _config.EvidenceFailureFreezesEntries)
                 {

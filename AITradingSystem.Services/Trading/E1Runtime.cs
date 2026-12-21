@@ -1271,6 +1271,73 @@ public sealed class E1Runtime
         finally { _gate.Release(); }
     }
 
+    /// <summary>
+    /// Blocker 10 (шаг 20): авто-замыкание ФАНТОМНЫХ lifecycle, созданных из собственных
+    /// ордеров бота до фикса распознавания (06–07.12: DOGE/BNB/XRP). Такие записи не
+    /// замыкаются собственными fills и вечно держат e1_unresolved > 0.
+    /// Условие консервативное: lifecycle не жив, и ВСЯ его биржевая evidence (entry+exit)
+    /// принадлежит боту — по префиксу, журналу намерений или durable BotOrderIds.
+    /// Настоящие external/manual lifecycle не трогаем: для них операторский manual-entry/archive.
+    /// Запись остаётся в ledger (аудиторский след) с AutoResolution=own-order-reclassified.
+    /// </summary>
+    public async Task<int> ReclassifyOwnOrderPhantomsAsync(
+        Func<string, IEnumerable<long>>? botOrderIdsProvider = null, CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var outcomes = await _ledger.LoadOutcomesAsync(ct);
+            var active = outcomes.Where(o => o.IsActiveUnresolved).ToList();
+            if (active.Count == 0) return 0;
+
+            var fills = await _ledger.LoadFillsAsync(ct);
+            var knownClientIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var intent in await _journal.LoadAsync(ct))
+                if (!string.IsNullOrWhiteSpace(intent.ClientOrderId)) knownClientIds.Add(intent.ClientOrderId);
+
+            var reclassified = 0;
+            foreach (var o in active)
+            {
+                ct.ThrowIfCancellationRequested();
+                // Живой lifecycle — не фантом по определению: его ещё сопровождает движок.
+                if (_positions.GetPositionById(o.LifecycleId) != null) continue;
+
+                var knownOrderIds = new HashSet<long>();
+                if (botOrderIdsProvider != null)
+                {
+                    try { foreach (var id in botOrderIdsProvider(o.Symbol).Where(x => x > 0)) knownOrderIds.Add(id); }
+                    catch { /* провайдер не критичен: остаёмся на префиксах/журнале */ }
+                }
+
+                var linked = SelectFills(fills, o.EntryIntentId, o.LifecycleId);
+                if (!PhantomLifecyclePolicy.IsPhantom(linked.Select(f => f.ClientOrderId), knownClientIds, knownOrderIds))
+                    continue;
+
+                var resolved = o with
+                {
+                    AutoResolution = PhantomLifecyclePolicy.OwnOrderResolution,
+                    AutoResolvedAtUtc = DateTime.UtcNow,
+                    UnresolvedReason = string.IsNullOrWhiteSpace(o.UnresolvedReason)
+                        ? PhantomLifecyclePolicy.OwnOrderResolution
+                        : o.UnresolvedReason + ";" + PhantomLifecyclePolicy.OwnOrderResolution
+                };
+                await _ledger.RecordOutcomeAsync(resolved, ct);
+                TrackEntryEvidence(o.LifecycleId, false);
+                _entryEvidenceAlertState.TryRemove(o.LifecycleId, out _);
+                TradeLog.Info("E1-PHANTOM-RECLASSIFIED", o.Symbol,
+                    $"lifecycle={o.LifecycleId} fills={linked.Count} resolution={PhantomLifecyclePolicy.OwnOrderResolution} " +
+                    "— вся биржевая evidence принадлежит собственным ордерам бота: фантомный external lifecycle " +
+                    "закрыт автоматически, исключён из e1_unresolved (запись сохранена в ledger)");
+                reclassified++;
+            }
+
+            if (reclassified > 0)
+                E1UnresolvedCount = (await _ledger.LoadOutcomesAsync(ct)).Count(o => o.IsActiveUnresolved);
+            return reclassified;
+        }
+        finally { _gate.Release(); }
+    }
+
     /// <summary>Blocker 9: список активных unresolved lifecycle для операторского UI/разбора.</summary>
     public async Task<IReadOnlyList<OutcomeLedgerRecord>> GetActiveUnresolvedAsync(CancellationToken ct = default)
     {
