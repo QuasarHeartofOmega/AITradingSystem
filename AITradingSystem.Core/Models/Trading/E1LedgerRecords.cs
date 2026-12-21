@@ -153,9 +153,27 @@ public sealed record OutcomeLedgerRecord : LedgerRecord
     [JsonIgnore]
     public bool IsArchived => string.Equals(OperatorResolution, "unresolved-archive", StringComparison.Ordinal);
 
-    /// <summary>Blocker 9: активный unresolved (не разобран оператором) — считается в e1_unresolved.</summary>
+    /// <summary>
+    /// Blocker 10 (шаг 20): АВТОМАТИЧЕСкое разрешение фантомного lifecycle, созданного из
+    /// собственного ордера бота (misclassification до фикса распознавания e1-). Это не
+    /// операторское действие: запись остаётся в ledger как аудиторский след, но исключается
+    /// из активных предупреждений и e1_unresolved. Пишется только когда непусто — payload hash
+    /// ранее записанных строк не меняется.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public string AutoResolution { get; init; } = string.Empty;
+
+    /// <summary>Blocker 10: момент автоматического разрешения (UTC). Только когда resolution непуст.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public DateTime? AutoResolvedAtUtc { get; init; }
+
+    /// <summary>Blocker 10: lifecycle разрешён автоматически (фантом из своих ордеров).</summary>
     [JsonIgnore]
-    public bool IsActiveUnresolved => Status == OutcomeStatus.Unresolved && !IsOperatorResolved;
+    public bool IsAutoResolved => !string.IsNullOrWhiteSpace(AutoResolution);
+
+    /// <summary>Blocker 9/10: активный unresolved (не разобран оператором и не авто-разрешён) — считается в e1_unresolved.</summary>
+    [JsonIgnore]
+    public bool IsActiveUnresolved => Status == OutcomeStatus.Unresolved && !IsOperatorResolved && !IsAutoResolved;
     public decimal RequestedQuantity { get; init; }
     public decimal RoundedQuantity { get; init; }
     public decimal EntryQuantity { get; init; }
