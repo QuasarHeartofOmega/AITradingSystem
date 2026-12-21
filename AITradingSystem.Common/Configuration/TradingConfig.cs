@@ -240,6 +240,18 @@ public sealed class TradingConfig
     /// <summary>P0.4a: grace after the entry fill timeout before reconciliation may cancel it.</summary>
     public int ReconciliationEntryGraceSeconds { get; set; } = 30;
 
+    /// <summary>Blocker 10: окно подтверждения submit — «не знаю origClientOrderId» ещё не потеря намерения.</summary>
+    public int ReconciliationIntentSubmitGraceSeconds { get; set; } = 90;
+
+    /// <summary>Blocker 10: bounded retry запроса ордера в пределах submit-grace.</summary>
+    public int ReconciliationIntentConfirmAttempts { get; set; } = 3;
+
+    /// <summary>Blocker 10: пауза между попытками подтверждения ордера, мс.</summary>
+    public int ReconciliationIntentConfirmRetryMs { get; set; } = 750;
+
+    /// <summary>Blocker 10: guard orphan-adopt, пока entry текущего процесса по символу в работе/недавно завершён.</summary>
+    public int ReconciliationEntryAdoptGuardSeconds { get; set; } = 120;
+
     /// <summary>P0.5: подхватывать сиротские позиции бота из журнала/ордеров при реконсиляции.</summary>
     public bool ReconciliationAdoptOrphanPositions { get; set; } = true;
 

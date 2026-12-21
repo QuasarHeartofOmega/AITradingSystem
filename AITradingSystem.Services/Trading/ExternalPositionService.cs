@@ -683,11 +683,14 @@ public sealed class ExternalPositionService
         return false;
     }
 
-    private static bool IsBotClientOrderId(string id) =>
-        id.StartsWith("mkt-", StringComparison.OrdinalIgnoreCase) || id.StartsWith("ent-", StringComparison.OrdinalIgnoreCase)
-        || id.StartsWith("cls-", StringComparison.OrdinalIgnoreCase) || id.StartsWith("oco-", StringComparison.OrdinalIgnoreCase)
-        || id.StartsWith("sl-", StringComparison.OrdinalIgnoreCase) || id.StartsWith("tp-", StringComparison.OrdinalIgnoreCase)
-        || id.StartsWith("e1", StringComparison.OrdinalIgnoreCase);
+    /// <summary>
+    /// Blocker 10: единый источник распознавания (BotOrderIdentity). Прежний локальный список
+    /// принимал любой id на "e1" без дефиса — слишком широко; теперь ровно актуальные префиксы.
+    /// </summary>
+    private static bool IsBotClientOrderId(string id) => BotOrderIdentity.HasBotPrefix(id);
+
+    /// <summary>Blocker 10: durable свои биржевые orderId по символу (для recon-распознавания).</summary>
+    public IReadOnlyCollection<long> GetBotOrderIds(string symbol) => BotOrderIdsFor(symbol);
 
     private static decimal Dec(string s) =>
         decimal.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : 0m;

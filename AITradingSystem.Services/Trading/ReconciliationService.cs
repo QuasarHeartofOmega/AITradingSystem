@@ -152,13 +152,17 @@ public sealed class ReconciliationService : IAsyncDisposable
     /// <summary>Колбэки движка: применить биржевой филл к позиции и подхватить сиротскую позицию.</summary>
     private Func<Position, ExecutionReport, string, CancellationToken, Task<bool>>? _applyExchangeFill;
     private Func<Position, CancellationToken, Task>? _adoptOrphanPosition;
+    /// <summary>Blocker 10: durable BotOrderIds (символ → свои биржевые orderId) из external-леджера.</summary>
+    private Func<string, IEnumerable<long>>? _botOrderIdsProvider;
 
     public ReconciliationReport? LastReport { get; private set; }
     public bool IsRunning => _cts is { IsCancellationRequested: false };
 
-    /// <summary>Префиксы детерминированных clientOrderId бота (P0.3/P0.1).</summary>
-    private static readonly string[] BotClientIdPrefixes = { "mkt-", "ent-", "cls-", "oco-", "sl-", "tp-" };
-    private static readonly string[] EntryPrefixes = { "mkt-", "ent-" };
+    /// <summary>
+    /// Blocker 10: единый источник префиксов — BotOrderIdentity (Core), включая e1-.
+    /// Локальный список без e1- превращал собственные resting-входы в EXTERNAL-ORDER.
+    /// </summary>
+    private static IReadOnlyList<string> EntryPrefixes => BotOrderIdentity.EntryPrefixes;
 
     public sealed record ReconciliationReport(
         DateTime AtUtc,
@@ -198,8 +202,10 @@ public sealed class ReconciliationService : IAsyncDisposable
     /// <summary>Подключить колбэки движка до StartAsync.</summary>
     public void Configure(
         Func<Position, ExecutionReport, string, CancellationToken, Task<bool>> applyExchangeFill,
-        Func<Position, CancellationToken, Task> adoptOrphanPosition)
+        Func<Position, CancellationToken, Task> adoptOrphanPosition,
+        Func<string, IEnumerable<long>>? botOrderIdsProvider = null)
     {
+        _botOrderIdsProvider = botOrderIdsProvider;
         _applyExchangeFill = applyExchangeFill ?? throw new ArgumentNullException(nameof(applyExchangeFill));
         _adoptOrphanPosition = adoptOrphanPosition ?? throw new ArgumentNullException(nameof(adoptOrphanPosition));
     }
@@ -365,7 +371,29 @@ public sealed class ReconciliationService : IAsyncDisposable
             var openLists = await _rest.GetOpenOrderListsAsync(ct: ct);
 
             var activeEntries = _executionQueue.ActiveEntries.Snapshot();
-            var report = Classify(positionsSnapshot, openOrders, openLists, activeEntries);
+            // Blocker 10: распознавание «свой» = префиксы ∪ durable журнал ∪ активные входы ∪ BotOrderIds.
+            var journalIntents = await _journal.LoadAsync(ct);
+            var knownBotClientIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var i in journalIntents)
+                if (!string.IsNullOrWhiteSpace(i.ClientOrderId)) knownBotClientIds.Add(i.ClientOrderId);
+            foreach (var e in activeEntries)
+                if (!string.IsNullOrWhiteSpace(e.ClientOrderId)) knownBotClientIds.Add(e.ClientOrderId);
+            var knownBotOrderIds = new HashSet<long>();
+            foreach (var pos in positionsSnapshot)
+            {
+                if (long.TryParse(pos.OpeningOrderId, out var opening) && opening > 0) knownBotOrderIds.Add(opening);
+                var snap = pos.SnapshotProtection();
+                foreach (var prot in snap.History.Concat(snap.Current != null ? new[] { snap.Current } : Array.Empty<ProtectiveOrderList>()))
+                {
+                    if (prot.StopOrderId > 0) knownBotOrderIds.Add(prot.StopOrderId);
+                    if (prot.TakeProfitOrderId > 0) knownBotOrderIds.Add(prot.TakeProfitOrderId);
+                    foreach (var id in prot.OrderIds.Where(x => x > 0)) knownBotOrderIds.Add(id);
+                }
+                if (_botOrderIdsProvider is null) continue;
+                try { foreach (var id in _botOrderIdsProvider(pos.Symbol).Where(x => x > 0)) knownBotOrderIds.Add(id); }
+                catch (Exception ex) { _logger.LogDebug(ex, "BotOrderIds provider failed for {Symbol}", pos.Symbol); }
+            }
+            var report = Classify(positionsSnapshot, openOrders, openLists, activeEntries, null, knownBotClientIds, knownBotOrderIds);
             LastReport = report;
             _metrics.RecordReconciliation(report.TotalIssues);
 
@@ -439,7 +467,9 @@ public sealed class ReconciliationService : IAsyncDisposable
         IReadOnlyList<Order> openOrders,
         IReadOnlyList<ProtectiveOrderList> openLists,
         IReadOnlyList<ActiveEntryIntent>? activeEntries = null,
-        DateTime? nowUtc = null)
+        DateTime? nowUtc = null,
+        IEnumerable<string>? knownBotClientOrderIds = null,
+        IEnumerable<long>? knownBotOrderIds = null)
     {
         var findings = new List<string>();
         var knownListIds = new HashSet<long>();
@@ -480,7 +510,7 @@ public sealed class ReconciliationService : IAsyncDisposable
             if (knownOrderIds.Contains(order.BinanceOrderId) || knownClientIds.Contains(order.ClientOrderId))
                 continue;
 
-            if (IsBotOrder(order.ClientOrderId))
+            if (IsBotOrder(order, knownBotClientOrderIds, knownBotOrderIds))
             {
                 if (EntryPrefixes.Any(p => order.ClientOrderId.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
                 {
@@ -526,8 +556,10 @@ public sealed class ReconciliationService : IAsyncDisposable
             orphanOco, orphanOrders, externalOrders, protectionMissing, findings, activeCount, skipped, unresolvedEntries);
     }
 
-    private static bool IsBotOrder(string clientOrderId) =>
-        BotClientIdPrefixes.Any(p => clientOrderId.StartsWith(p, StringComparison.OrdinalIgnoreCase));
+    /// <summary>Blocker 10: префикс ∪ durable журнал/активные входы ∪ BotOrderIds.</summary>
+    private static bool IsBotOrder(Order order,
+        IEnumerable<string>? knownBotClientOrderIds = null, IEnumerable<long>? knownBotOrderIds = null) =>
+        BotOrderIdentity.IsBotOrder(order.ClientOrderId, order.BinanceOrderId, knownBotClientOrderIds, knownBotOrderIds);
 
     /// <summary>Применение филлов, подхват сирот, снятие сиротских ордеров бота.</summary>
     private async Task RemediateAsync(
@@ -741,7 +773,7 @@ public sealed class ReconciliationService : IAsyncDisposable
             foreach (var order in openOrders)
             {
                 if (knownOrderIds.Contains(order.BinanceOrderId) || knownClientIds.Contains(order.ClientOrderId)) continue;
-                if (!IsBotOrder(order.ClientOrderId)) continue;
+                if (!IsBotOrder(order, knownBotClientOrderIds, knownBotOrderIds)) continue;
                 var isEntry = EntryPrefixes.Any(p => order.ClientOrderId.StartsWith(p, StringComparison.OrdinalIgnoreCase));
                 var entryAction = EntryReconciliationAction.CancelOrphan;
                 ActiveEntryIntent? entry = null;

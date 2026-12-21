@@ -81,3 +81,37 @@ public sealed class ActiveEntryRegistry
             ? EntryReconciliationAction.ResolveUnresolved : EntryReconciliationAction.SkipActive;
     }
 }
+
+/// <summary>
+/// Blocker 10: гонки «запрос к бирже раньше фактической постановки ордера» и orphan-adopt
+/// во время entry/OCO-wiring текущего процесса. Политика чистая и тестируемая.
+/// </summary>
+public static class EntrySubmitPolicy
+{
+    /// <summary>true = «биржа не знает ключ» ещё не доказательство потери намерения (submit не подтверждён).</summary>
+    public static bool ShouldWaitForSubmit(DateTime createdAtUtc, DateTime updatedAtUtc, DateTime nowUtc,
+        int submitGraceSeconds, bool activeEntryPresent)
+    {
+        if (activeEntryPresent) return true;
+        if (submitGraceSeconds <= 0) return false;
+        var last = createdAtUtc >= updatedAtUtc ? createdAtUtc : updatedAtUtc;
+        var since = (nowUtc - last).TotalSeconds;
+        return since >= 0 && since < submitGraceSeconds;
+    }
+
+    /// <summary>
+    /// true = entry текущего процесса по СИМВОЛУ ещё в работе. Guard по символу, а не только по
+    /// clientOrderId: вторая попытка входа получает новый ключ (XRP 07.12: adopt через 3 мс после PROTECTION).
+    /// </summary>
+    public static bool IsEntryInFlight(string symbol, DateTime intentUpdatedAtUtc, DateTime nowUtc,
+        int adoptGuardSeconds, IEnumerable<ActiveEntryIntent> activeEntries)
+    {
+        foreach (var e in activeEntries)
+        {
+            if (!e.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase)) continue;
+            if (!e.IsTerminal && !e.LifecycleCompleted) return true;
+            if (adoptGuardSeconds > 0 && (nowUtc - e.UpdatedAtUtc).TotalSeconds < adoptGuardSeconds) return true;
+        }
+        return adoptGuardSeconds > 0 && (nowUtc - intentUpdatedAtUtc).TotalSeconds < adoptGuardSeconds;
+    }
+}

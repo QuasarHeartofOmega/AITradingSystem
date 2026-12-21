@@ -140,4 +140,17 @@ public static class DustPolicy
         var tail = positionQuantity - protectionQuantity;
         return tail > 0m ? tail : 0m;
     }
+
+    /// <summary>
+    /// Blocker 10: dust — НЕпроданный остаток подтверждённого входа, а не весь объём позиции.
+    /// Лог 07.12: dust=1399.4873 при реальном остатке 0.099 → exit+dust > entry → вечный
+    /// entry-evidence-gap. Инвариант: 0 ≤ dust ≤ max(0, entry − exit).
+    /// </summary>
+    public static decimal ResolveDustQuantity(decimal entryQuantity, decimal exitQuantity, decimal reportedDust)
+    {
+        if (reportedDust <= 0m) return 0m;
+        if (entryQuantity <= 0m) return Math.Max(0m, reportedDust);
+        var residual = entryQuantity - exitQuantity;
+        return residual <= 0m ? 0m : Math.Min(reportedDust, residual);
+    }
 }

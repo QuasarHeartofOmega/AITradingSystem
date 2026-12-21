@@ -336,7 +336,8 @@ public sealed class TradingEngine : IAsyncDisposable
 
             // P0.5: реконсиляция с биржей + user-data stream (в paper/без ключей — тихий пропуск).
             // Колбэки применения филлов/подхвата сирот регистрируются до старта контура.
-            _reconciliation.Configure(ApplyExchangeFillAsync, AdoptOrphanPositionAsync);
+            // Blocker 10: recon распознаёт свои ордера ещё и по durable BotOrderIds external-леджера.
+            _reconciliation.Configure(ApplyExchangeFillAsync, AdoptOrphanPositionAsync, _externalPositions.GetBotOrderIds);
             await _reconciliation.StartAsync(ct);
 
             // Warmup-fix: загрузка модели больше НЕ блокирует старт детерминированного контура.
