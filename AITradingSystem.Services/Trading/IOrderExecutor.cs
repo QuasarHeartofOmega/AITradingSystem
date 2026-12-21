@@ -48,4 +48,10 @@ public interface IOrderExecutor
     /// true — на бирже защитных ног не осталось.
     /// </summary>
     Task<bool> CancelProtectionAsync(Position position, CancellationToken ct = default);
+
+    /// <summary>
+    /// Phase 8.2: трекер фактических издержек исполнения (назначается движком).
+    /// null = сбор выключен, вход работает без гейта издержек.
+    /// </summary>
+    ExecutionCostTracker? CostTracker { get; set; }
 }

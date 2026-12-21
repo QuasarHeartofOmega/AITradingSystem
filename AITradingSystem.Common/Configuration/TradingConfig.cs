@@ -277,6 +277,12 @@ public sealed class TradingConfig
     /// <summary>Phase 8.1: paper post-only моделирует очередь/вероятность fill, а не мгновенное исполнение.</summary>
     public bool PaperMakerQueueModel { get; set; } = true;
 
+    /// <summary>
+    /// Phase 8.2: потолок ожидаемых издержек исполнения в R (проскальзывание + adverse selection).
+    /// Дороже — вход не берётся: издержки съедают edge раньше комиссии.
+    /// </summary>
+    public double MaxExecutionCostR { get; set; } = 0.35;
+
     /// <summary>P0.5: подхватывать сиротские позиции бота из журнала/ордеров при реконсиляции.</summary>
     public bool ReconciliationAdoptOrphanPositions { get; set; } = true;
 
