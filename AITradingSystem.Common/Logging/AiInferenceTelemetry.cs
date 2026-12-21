@@ -106,6 +106,37 @@ public static class AiInferenceTelemetry
         return new MemoryAttribution(expected, observed, unattributed, coverage);
     }
 
+    /// <summary>
+    /// Blocker 11: ИЗМЕРЕННЫЕ фазы нативных аллокаций при загрузке (до/после весов и
+    /// до/после создания контекста). Дополняют ожидание из GGUF фактом: сколько реально
+    /// заняли веса и сколько — контекст (KV + compute-буферы) ещё до первого инференса.
+    /// </summary>
+    public readonly record struct MeasuredLoadPhases(
+        double WeightsWorkingSetMb, double WeightsPrivateMb,
+        double ContextWorkingSetMb, double ContextPrivateMb,
+        int Ctx, int GpuLayers, string KvType)
+    {
+        public double LoadWorkingSetMb => WeightsWorkingSetMb + ContextWorkingSetMb;
+        public double LoadPrivateMb => WeightsPrivateMb + ContextPrivateMb;
+    }
+
+    private static MeasuredLoadPhases? _measuredPhases;
+
+    public static void SetMeasuredLoadPhases(double weightsWsMb, double weightsPrivateMb,
+        double contextWsMb, double contextPrivateMb, int ctx, int gpuLayers, string kvType)
+    {
+        lock (Gate)
+        {
+            _measuredPhases = new MeasuredLoadPhases(weightsWsMb, weightsPrivateMb, contextWsMb, contextPrivateMb,
+                ctx, gpuLayers, kvType ?? "F16");
+        }
+    }
+
+    public static MeasuredLoadPhases? GetMeasuredLoadPhases()
+    {
+        lock (Gate) { return _measuredPhases; }
+    }
+
     /// <summary>Сброс окна (юнит-тесты/новый прогон).</summary>
     public static void Reset()
     {
@@ -116,6 +147,7 @@ public static class AiInferenceTelemetry
             _queueMaxMs = 0;
             FirstFinishedUtc = null;
             _memoryExpectation = null;
+            _measuredPhases = null;
         }
     }
 

@@ -463,7 +463,10 @@ public sealed class QwenModel : IAIModel
         _weights = null;
         _params = null;
 
+        // Blocker 11: фазовая инструментация нативных аллокаций — веса отдельно от контекста.
+        var beforeWeights = NativeMemoryProbe.Capture();
         var weights = LLamaWeights.LoadFromFile(modelParams);
+        var afterWeights = NativeMemoryProbe.Capture();
         KvManagedExecutor executor;
         try
         {
@@ -475,6 +478,10 @@ public sealed class QwenModel : IAIModel
             weights.Dispose();
             throw;
         }
+
+        // Blocker 11: контекст (KV + compute-буферы) аллоцируется здесь — замеряем отдельно.
+        var afterContext = NativeMemoryProbe.Capture();
+        NativeMemoryProbe.ReportLoadPhases(beforeWeights, afterWeights, afterContext, ctx, layers, kvType.ToString());
 
         _params = modelParams;
         _weights = weights;
