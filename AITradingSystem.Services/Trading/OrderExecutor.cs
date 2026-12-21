@@ -278,6 +278,30 @@ public sealed class OrderExecutor : IOrderExecutor, IDisposable
             }
         }
 
+        // Phase 8.2: ожидаемые издержки исполнения — не только комиссия. Серия плохих филлов
+        // ставит символ на паузу; дорогой bucket блокирует вход до появления edge.
+        if (CostTracker is { } costs && currentOrderBook?.BestBid is { } costBid && currentOrderBook.BestAsk is { } costAsk)
+        {
+            if (costs.IsPaused(signal.Symbol))
+            {
+                TradeLog.Rejected(signal.Symbol, "execution-cost", "пауза после серии плохих филлов (adverse selection)");
+                return null;
+            }
+            var depthQuote = currentOrderBook.Bids.Take(5).Sum(e => e.Price * e.Quantity)
+                             + currentOrderBook.Asks.Take(5).Sum(e => e.Price * e.Quantity);
+            var costBucket = costs.BucketFor(signal.Symbol, executionPrice * quantity, depthQuote,
+                PostOnlyPolicy.SpreadBps(costBid, costAsk));
+            var costStats = costs.Estimate(costBucket);
+            TradeLog.Decision(signal.Symbol, "EXEC-COST", costs.Describe(costBucket));
+            if (costStats.ExpectedCostR > _tradingConfig.MaxExecutionCostR)
+            {
+                TradeLog.Rejected(signal.Symbol, "execution-cost",
+                    $"ожидаемые издержки {costStats.ExpectedCostR:F3}R > порога {_tradingConfig.MaxExecutionCostR:F3}R");
+                return null;
+            }
+            if (!_tradingConfig.UseMarketEntry) costs.NoteSubmitted(costBucket);
+        }
+
         // === Фильтры символа: округление до stepSize/tickSize, minQty/minNotional ===
         // Применяем и в paper-режиме (best effort): иначе «бумажные» сделки проходят там,
         // где реальная биржа ордер отклонит, и статистика paper-режима врёт.
@@ -408,7 +432,22 @@ public sealed class OrderExecutor : IOrderExecutor, IDisposable
             var fillStopwatch = Stopwatch.StartNew();
             var filled = await WaitForFillAsync(order, ct);
             if (filled.ExecutedQuantity > 0m)
+            {
                 _metrics?.RecordPostOnlyFilled(fillStopwatch.Elapsed.TotalMilliseconds, filled.ExecutedQuantity);
+                // Phase 8.2: arrival mid → fill → mid после 1/5/15 мин (замер делает трекер).
+                if (CostTracker is { } fillCosts && currentOrderBook?.MidPrice is { } arrivalMid)
+                {
+                    var riskQuote = signal.StopLoss is { } sl && sl > 0m
+                        ? Math.Abs(executionPrice - sl) * filled.ExecutedQuantity
+                        : 0m;
+                    var depthQuote = currentOrderBook.Bids.Take(5).Sum(e => e.Price * e.Quantity)
+                                     + currentOrderBook.Asks.Take(5).Sum(e => e.Price * e.Quantity);
+                    var bucket = fillCosts.BucketFor(signal.Symbol, executionPrice * filled.ExecutedQuantity, depthQuote,
+                        PostOnlyPolicy.SpreadBps(currentOrderBook.BestBid ?? 0m, currentOrderBook.BestAsk ?? 0m));
+                    fillCosts.NoteFill(signal.Symbol, bucket, side == OrderSide.Buy, arrivalMid,
+                        filled.AverageFillPrice ?? executionPrice, riskQuote);
+                }
+            }
             else if (filled.Status == OrderStatus.Expired)
                 _metrics?.RecordPostOnlyExpired();
             else
@@ -993,6 +1032,9 @@ public sealed class OrderExecutor : IOrderExecutor, IDisposable
     /// Опрос статуса ордера до полного исполнения или таймаута.
     /// По таймауту неисполненный остаток отменяется, исполненная часть возвращается.
     /// </summary>
+    /// <summary>Phase 8.2: сбор издержек исполнения (назначается движком).</summary>
+    public ExecutionCostTracker? CostTracker { get; set; }
+
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, OrderBook> _latestBooks =
         new(StringComparer.OrdinalIgnoreCase);
 

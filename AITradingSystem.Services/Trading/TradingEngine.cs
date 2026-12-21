@@ -35,6 +35,8 @@ public sealed class TradingEngine : IAsyncDisposable
     private readonly PositionMonitor _positionMonitor;
     private readonly ExecutionQueue _executionQueue;
     private readonly ReconciliationService _reconciliation;
+    /// <summary>Phase 8.2: фактические издержки исполнения по бакетам и пауза по серии плохих филлов.</summary>
+    private readonly ExecutionCostTracker _executionCosts = new();
     private readonly ClockDriftMonitor _clockDriftMonitor;
     private readonly ConfidenceThresholdTuner _confidenceTuner;
     private readonly IOrderExecutor _orderExecutor;
@@ -336,6 +338,10 @@ public sealed class TradingEngine : IAsyncDisposable
 
             // P0.5: реконсиляция с биржей + user-data stream (в paper/без ключей — тихий пропуск).
             // Колбэки применения филлов/подхвата сирот регистрируются до старта контура.
+            // Phase 8.2: трекер издержек исполнения —.mid берётся из последней свечи символа.
+            _orderExecutor.CostTracker = _executionCosts;
+            _executionCosts.Configure(sym => GetCurrentCandle(sym)?.Close);
+
             // Blocker 10: recon распознаёт свои ордера ещё и по durable BotOrderIds external-леджера.
             _reconciliation.Configure(ApplyExchangeFillAsync, AdoptOrphanPositionAsync, _externalPositions.GetBotOrderIds);
             await _reconciliation.StartAsync(ct);
@@ -1036,6 +1042,8 @@ public sealed class TradingEngine : IAsyncDisposable
             ctx.Features["entry_volume_divergence"] = entryQuality.VolumeDivergence ? 1m : 0m;
             ctx.Features["entry_marginal_prior"] = entryQuality.MarginalZone ? 1m : 0m;
             ctx.Features["dist_ema20_atr"] = (decimal)entryQuality.DistanceToEma20Atr;
+            // Phase 8.2: волатильность символа для бакета издержек size×depth×vol×spread.
+            _executionCosts.NoteVolatility(symbol, (double)rawSnapshot.ATRPercent);
 
             TradeLog.Decision(symbol, "ENTRY-QUALITY",
                 $"{string.Join(", ", entryQuality.Facts)}; mode={entryMode}; {entryQuality.Reason}");
