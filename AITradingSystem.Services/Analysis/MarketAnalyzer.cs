@@ -791,6 +791,22 @@ public sealed class MarketAnalyzer
     }
 
     /// <summary>
+    /// Phase 8.4: сырой снимок индикаторов (цена/EMA/ATR/OBV/BB) для политики качества входа.
+    /// Тот же шлюз и те же условия готовности, что и у словаря для AI.
+    /// </summary>
+    public NormalizedIndicatorSnapshot? GetRawSnapshot(string symbol, OHLCV currentCandle)
+    {
+        var state = GetState(symbol);
+        lock (state.Gate)
+        {
+            if (state.RecoveryRequired || !state.Calculator.AllReady) return null;
+            if (state.Parked) return null;
+            if (state.QuarantinedUntilUtc != default && DateTime.UtcNow < state.QuarantinedUntilUtc) return null;
+            return state.Calculator.GetNormalizedSnapshot(currentCandle);
+        }
+    }
+
+    /// <summary>
     /// Получить нормализованный снимок индикаторов для AI.
     /// </summary>
     public Dictionary<string, decimal>? GetIndicatorSnapshot(string symbol, OHLCV currentCandle)

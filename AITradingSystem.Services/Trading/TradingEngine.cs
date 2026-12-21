@@ -1009,6 +1009,46 @@ public sealed class TradingEngine : IAsyncDisposable
             System.Text.Encoding.UTF8.GetBytes(System.Text.Json.JsonSerializer.Serialize(indicators))))[..16].ToLowerInvariant();
         TradeLog.Decision(symbol, "PRE-SCORE", $"{preScore.Summary}; {preScore.ReasonsText}");
 
+        // Phase 8.4: качество входа — перерастяжение в ATR, расхождение объёма, маржинальная зона.
+        // Факты уходят в EngineScore.Facts и в признаки бакета, а не только текстом в логе.
+        var rawSnapshot = _marketAnalyzer.GetRawSnapshot(symbol, currentCandle);
+        if (rawSnapshot != null)
+        {
+            var qualityCalibration = BuildCalibrationContext(symbol, indicators, currentCandle.Close, hasPosition: false);
+            var entryQuality = EntryQualityPolicy.Evaluate(
+                rawSnapshot.Price, rawSnapshot.Ema20, rawSnapshot.Ema50, rawSnapshot.AtrAbsolute,
+                rawSnapshot.BollingerPosition, rawSnapshot.OBVTrend,
+                preScore.Direction >= 0m ? 1 : -1,
+                (double)preScore.PriorConfidence, (double)qualityCalibration.MinConfidence,
+                _config.AntiChaseMaxEma20Atr, _config.MarginalPriorDelta);
+            var entryMode = EntryQualityPolicy.DecideEntryMode(entryQuality, _config.AntiChaseBlockEnabled);
+
+            preScore = new EngineScore
+            {
+                Direction = preScore.Direction,
+                PriorConfidence = preScore.PriorConfidence,
+                Components = preScore.Components,
+                Reasons = preScore.Reasons,
+                Facts = preScore.Facts.Concat(entryQuality.Facts).ToList()
+            };
+            ctx.PreScore = preScore;
+            ctx.Features["entry_overextended"] = entryQuality.Overextended ? 1m : 0m;
+            ctx.Features["entry_volume_divergence"] = entryQuality.VolumeDivergence ? 1m : 0m;
+            ctx.Features["entry_marginal_prior"] = entryQuality.MarginalZone ? 1m : 0m;
+            ctx.Features["dist_ema20_atr"] = (decimal)entryQuality.DistanceToEma20Atr;
+
+            TradeLog.Decision(symbol, "ENTRY-QUALITY",
+                $"{string.Join(", ", entryQuality.Facts)}; mode={entryMode}; {entryQuality.Reason}");
+
+            if (entryMode == "skip" && preScore.DirectionName != "FLAT")
+            {
+                TradeLog.Rejected(symbol, "entry-quality", entryQuality.Reason);
+                await ctx.RejectAsync("entry-quality", "anti_chase_overextended", entryQuality.Reason, ct);
+                return;
+            }
+        }
+
+
         // 4. P0.5: детерминированный сигнал БЕЗ ожидания LLM. Направление/prior — PreScore,
         //    цены — математика движка. LLM может только запретить (VetoOnly) или наблюдаться
         //    (Shadow/Explainer); её BUY никогда не создаёт ордер.
