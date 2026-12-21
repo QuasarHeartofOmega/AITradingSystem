@@ -167,6 +167,21 @@ public sealed class ResourceHeartbeatService : IDisposable
                 TradeLog.Warn("MEMORY-ATTRIBUTION", null,
                     "ожидание плато не опубликовано (GGUF-метаданные недоступны) — ступень не атрибутирована");
             }
+
+            // Blocker 11: измеренные фазы загрузки + ступень первого инференса = полное плато.
+            var measured = AiInferenceTelemetry.GetMeasuredLoadPhases();
+            if (measured.HasValue)
+            {
+                var mp = measured.Value;
+                var inferenceStepMb = Math.Max(0d, workingSetMb - before);
+                TradeLog.Info("MEMORY-PLATEAU", null,
+                    $"weights_ws_mb={LogOptions.N(mp.WeightsWorkingSetMb, "F1")} context_ws_mb={LogOptions.N(mp.ContextWorkingSetMb, "F1")} " +
+                    $"inference_step_mb={LogOptions.N(inferenceStepMb, "F1")} plateau_total_mb={LogOptions.N(mp.LoadWorkingSetMb + inferenceStepMb, "F1")} " +
+                    $"weights_private_mb={LogOptions.N(mp.WeightsPrivateMb, "F1")} context_private_mb={LogOptions.N(mp.ContextPrivateMb, "F1")} " +
+                    $"ws_now_mb={LogOptions.N(workingSetMb, "F1")} ctx={mp.Ctx} gpu_layers={mp.GpuLayers} kv={mp.KvType} " +
+                    "— плато разложено по измеренным фазам: веса + контекст(KV/compute) + первый инференс; " +
+                    "дальнейший тренд считается от этого baseline (утечка ≠ разовая аллокация)");
+            }
         }
 
         double trendMbPerHour;
