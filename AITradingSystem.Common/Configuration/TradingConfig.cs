@@ -268,6 +268,15 @@ public sealed class TradingConfig
     /// </summary>
     public double MarginalPriorDelta { get; set; } = 0.02;
 
+    /// <summary>Phase 8.1: коридор спреда для maker-входа, bps (BTTC 3.28% должен блокироваться).</summary>
+    public double MakerMaxSpreadBps { get; set; } = 25;
+
+    /// <summary>Phase 8.1: допустимый уход цены от mid на момент постановки, bps (иначе cancel/reprice).</summary>
+    public double MakerMaxDriftBps { get; set; } = 35;
+
+    /// <summary>Phase 8.1: paper post-only моделирует очередь/вероятность fill, а не мгновенное исполнение.</summary>
+    public bool PaperMakerQueueModel { get; set; } = true;
+
     /// <summary>P0.5: подхватывать сиротские позиции бота из журнала/ордеров при реконсиляции.</summary>
     public bool ReconciliationAdoptOrphanPositions { get; set; } = true;
 
