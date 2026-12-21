@@ -252,6 +252,22 @@ public sealed class TradingConfig
     /// <summary>Blocker 10: guard orphan-adopt, пока entry текущего процесса по символу в работе/недавно завершён.</summary>
     public int ReconciliationEntryAdoptGuardSeconds { get; set; } = 120;
 
+    /// <summary>
+    /// Phase 8.4: anti-chase. Расстояние цены до EMA20 в ATR, выше которого вход считается
+    /// «на излёте импульса». Наблюдение 27.11 DASH: вход по закрытой свече после импульса
+    /// попал в локальный максимум, TP не достигался ни разу.
+    /// </summary>
+    public double AntiChaseMaxEma20Atr { get; set; } = 2.5;
+
+    /// <summary>Phase 8.4: блокировать перерастянутый вход (false = только флаг в фактах).</summary>
+    public bool AntiChaseBlockEnabled { get; set; } = true;
+
+    /// <summary>
+    /// Phase 8.4: маржинальная зона — prior превышает порог менее чем на эту величину.
+    /// Отдельный бакет и отдельная статистика; решение по EV, а не вкусово.
+    /// </summary>
+    public double MarginalPriorDelta { get; set; } = 0.02;
+
     /// <summary>P0.5: подхватывать сиротские позиции бота из журнала/ордеров при реконсиляции.</summary>
     public bool ReconciliationAdoptOrphanPositions { get; set; } = true;
 
