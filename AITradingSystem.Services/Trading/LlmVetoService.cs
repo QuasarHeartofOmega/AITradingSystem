@@ -1,4 +1,5 @@
 using AITradingSystem.Common.Configuration;
+using AITradingSystem.Common.Diagnostics;
 using AITradingSystem.Common.Logging;
 using AITradingSystem.Core.Models.Enums;
 using AITradingSystem.Core.Models.Trading;
