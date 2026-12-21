@@ -57,6 +57,55 @@ public static class AiInferenceTelemetry
         }
     }
 
+    /// <summary>
+    /// Blocker 11: ожидание нативного плато, опубликованное при планировании загрузки модели.
+    /// Веса резидентны уже после прогрева, поэтому ступень НА ПЕРВОМ ИНФЕРЕНСЕ — это KV +
+    /// compute/staging, а не веса. Всё, что сверх ожидания, — неатрибутированный остаток
+    /// (нативные арены llama.cpp / Vulkan staging), кандидат на отдельную инструментацию.
+    /// </summary>
+    public readonly record struct MemoryExpectation(
+        double WeightsMb, double KvMb, double ComputeMb, int Ctx, int Batch, string KvType, bool FlashAttention)
+    {
+        public double ExpectedInferenceStepMb => KvMb + ComputeMb;
+        public double ExpectedTotalMb => WeightsMb + KvMb + ComputeMb;
+    }
+
+    private static MemoryExpectation? _memoryExpectation;
+
+    public static void SetMemoryExpectation(double weightsMb, double kvMb, double computeMb,
+        int ctx, int batch, string kvType, bool flashAttention)
+    {
+        lock (Gate)
+        {
+            _memoryExpectation = new MemoryExpectation(weightsMb, kvMb, computeMb, ctx, batch, kvType ?? "F16", flashAttention);
+        }
+    }
+
+    public static MemoryExpectation? GetMemoryExpectation()
+    {
+        lock (Gate) { return _memoryExpectation; }
+    }
+
+    /// <summary>Результат сверки ожидания с наблюдаемой ступенью working set.</summary>
+    public readonly record struct MemoryAttribution(
+        double ExpectedStepMb, double ObservedStepMb, double UnattributedMb, double CoveragePercent)
+    {
+        public string Summary() =>
+            string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                "expected_step_mb={0:F1} observed_step_mb={1:F1} unattributed_mb={2:F1} coverage_pct={3:F0}",
+                ExpectedStepMb, ObservedStepMb, UnattributedMb, CoveragePercent);
+    }
+
+    /// <summary>Чистая сверка: сколько ступени объясняется KV/compute, сколько — нет.</summary>
+    public static MemoryAttribution ComputeAttribution(double expectedStepMb, double observedStepMb)
+    {
+        var expected = Math.Max(0d, expectedStepMb);
+        var observed = Math.Max(0d, observedStepMb);
+        var unattributed = Math.Max(0d, observed - expected);
+        var coverage = observed > 0d ? Math.Min(100d, expected / observed * 100d) : 0d;
+        return new MemoryAttribution(expected, observed, unattributed, coverage);
+    }
+
     /// <summary>Сброс окна (юнит-тесты/новый прогон).</summary>
     public static void Reset()
     {
@@ -66,6 +115,7 @@ public static class AiInferenceTelemetry
             Total = Succeeded = Cancelled = Failed = 0;
             _queueMaxMs = 0;
             FirstFinishedUtc = null;
+            _memoryExpectation = null;
         }
     }
 

@@ -275,18 +275,22 @@ public sealed class QwenModel : IAIModel
         var ctx = _config.ContextSize;
 
         if (ActiveBackend == AiBackend.Cpu)
+            PublishMemoryExpectation(ctx);
             return (ctx, 0, null);
 
         if (!_config.AutoFitGpu)
+            PublishMemoryExpectation(ctx);
             return (ctx, ResolveConfiguredGpuLayers(), null);
 
         var info = _modelInfo;
         var free = _gpu?.VramFreeMb ?? 0;
 
         if (info == null || info.BlockCount <= 0)
+            PublishMemoryExpectation(ctx);
             return (ctx, ResolveConfiguredGpuLayers(), "GGUF-метаданные недоступны — GpuLayers взят из конфига");
 
         if (free <= 0)
+            PublishMemoryExpectation(ctx);
             return (ctx, ResolveConfiguredGpuLayers(), "свободная VRAM неизвестна — GpuLayers взят из конфига");
 
         var kv = ParseKvType(_config.KvCacheType);
@@ -310,8 +314,10 @@ public sealed class QwenModel : IAIModel
                          $"(< MinGpuLayers={_config.MinGpuLayers})";
 
             if (_config.AllowCpuFallback && ActivateCpuFallback(out var cpuNote))
+                PublishMemoryExpectation(ctx);
                 return (ctx, 0, reason + $" — работаем на CPU ({cpuNote})");
 
+            PublishMemoryExpectation(ctx);
             return (ctx, Math.Max(layers, 0), reason + " — грузим как есть (CPU-фолбэк недоступен/выключен)");
         }
 
@@ -319,7 +325,26 @@ public sealed class QwenModel : IAIModel
         var detail = $"{scope} оффлоад {layers}/{info.BlockCount} слоёв, ctx={ctx}, VRAM free={free} MiB, " +
                      $"KV={info.KvCacheMb(ctx, kv):F0} MiB, compute≈{info.ComputeBufferEstimate(batch, ctx, _config.FlashAttention):F0} MiB";
 
+        PublishMemoryExpectation(ctx);
         return (ctx, layers, note == null ? detail : note + "; " + detail);
+    }
+
+    /// <summary>
+    /// Blocker 11: публикуем ожидание нативного плато (веса + KV(ctx) + compute) ДО первого
+    /// инференса. ResourceHeartbeatService сверяет с ним наблюдаемую ступень working set и
+    /// показывает неатрибутированный остаток — вместо «ступень неизвестно откуда».
+    /// </summary>
+    private void PublishMemoryExpectation(int ctx)
+    {
+        var info = _modelInfo;
+        if (info == null) return;
+        var kvType = ParseKvType(_config.KvCacheType);
+        var batch = _config.BatchSize;
+        AiInferenceTelemetry.SetMemoryExpectation(
+            info.WeightBytesTotal / 1048576.0,
+            info.KvCacheMb(ctx, kvType),
+            info.ComputeBufferEstimate(batch, ctx, _config.FlashAttention),
+            ctx, batch, kvType.ToString(), _config.FlashAttention);
     }
 
     private static KvCacheType ParseKvType(string? value) =>
