@@ -46,6 +46,14 @@ public sealed class LlmVetoService : IAsyncDisposable
     private readonly ConcurrentDictionary<string, Task> _tasks = new(StringComparer.OrdinalIgnoreCase);
     private readonly CancellationTokenSource _shutdownCts = new();
 
+    // Phase 7/7.1 (шаг 23): цена/польза роли, автобюджет по фактической latency,
+    // периодический shadow-прогон вне entry-пути и отчёт «цена/польза».
+    private readonly ShadowUtilityLedger _ledger = new();
+    private readonly ConcurrentDictionary<string, (DateTime Candle, string Hash, Dictionary<string, decimal> Indicators, string? News, AiRequestContext Context)> _lastRequest =
+        new(StringComparer.OrdinalIgnoreCase);
+    private Timer? _probeTimer;
+    private Timer? _reportTimer;
+
     private const int MaxCachedVerdicts = 512;
 
     public LlmVetoService(IAIModel aiModel, AppConfig config, MetricsCollector metrics, ILogger<LlmVetoService> logger)
@@ -54,6 +62,84 @@ public sealed class LlmVetoService : IAsyncDisposable
         _config = (config ?? throw new ArgumentNullException(nameof(config))).AI;
         _metrics = metrics ?? throw new ArgumentNullException(nameof(metrics));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+
+        // Phase 7: run-шапка AI — роль, бюджет, ctx/thinking, backend/offload, модель.
+        TradeLog.Info("AI-RUN-HEADER", null,
+            $"role={EffectiveRole} budget_s={_config.VetoBudgetSeconds} auto_budget={_config.BudgetAutoTune} " +
+            $"ctx={_config.ContextSize} thinking_budget={_config.ThinkingBudgetTokens} backend={_config.Backend} " +
+            $"gpu_layers={_config.GpuLayers} model={_config.ModelPath} build={BuildInfo.Hash} " +
+            $"shadow_probe_min={_config.ShadowProbeMinutes} utility_report_min={_config.UtilityReportMinutes}");
+
+        if (_config.ShadowProbeMinutes > 0)
+        {
+            var probe = TimeSpan.FromMinutes(_config.ShadowProbeMinutes);
+            _probeTimer = new Timer(_ => ProbeShadow(), null, probe, probe);
+        }
+        if (_config.UtilityReportMinutes > 0)
+        {
+            var report = TimeSpan.FromMinutes(_config.UtilityReportMinutes);
+            _reportTimer = new Timer(_ => EmitUtilityReport(), null, report, report);
+        }
+    }
+
+    /// <summary>
+    /// Phase 7/7.1: эффективная роль по факту. Слабое железо без измеренной пользы → Off
+    /// (модель не грузится зря), систематические отмены → пересмотр, avoided_R ≤ false_veto_cost
+    /// на достаточной выборке → Explainer.
+    /// </summary>
+    public AiRole EffectiveRole
+    {
+        get
+        {
+            var configured = _config.ResolvedRole;
+            if (configured == AiRole.Off) return AiRole.Off;
+            var gpu = AI.GpuProbe.Detect();
+            var snap = AiInferenceTelemetry.GetSnapshot();
+            var (role, reason) = LlmRolePolicy.RecommendRole(configured.ToString(), gpu.IsLegacyAmd,
+                _config.WeakHardwareRole, _ledger.Paired, (int)snap.Cancelled, (int)snap.Total,
+                _ledger.AvoidedR, _ledger.FalseVetoCostR);
+            if (!string.Equals(role, configured.ToString(), StringComparison.OrdinalIgnoreCase))
+                TradeLog.Info("AI-ROLE-POLICY", null, $"role={role} was={configured} — {reason}");
+            return Enum.TryParse<AiRole>(role, true, out var parsed) ? parsed : configured;
+        }
+    }
+
+    /// <summary>Phase 7.1: кандидат движка для парного учёта (Hold и liquidity/data-отказы исключаются).</summary>
+    public bool NoteCandidate(string symbol, string engineAction, string? gateRejectReason) =>
+        _ledger.NoteCandidate(symbol, engineAction, gateRejectReason);
+
+    /// <summary>Phase 7.1: исход veto в R (тень отклонённых), в т.ч. опоздавшего.</summary>
+    public void NoteOutcomeR(double realizedR, bool vetoWouldBlock) => _ledger.NoteOutcomeR(realizedR, vetoWouldBlock);
+
+    /// <summary>Phase 7.1: отчёт «цена/польза Shadow» — latency (с отменёнными) + плато памяти.</summary>
+    public void EmitUtilityReport()
+    {
+        var snap = AiInferenceTelemetry.GetSnapshot();
+        var measured = AiInferenceTelemetry.GetMeasuredLoadPhases();
+        var plateau = measured?.LoadWorkingSetMb ?? 0d;
+        _ledger.EmitReport(plateau, snap.CancelledP50Ms, snap.CancelledP90Ms, snap.CancelledMaxMs,
+            (int)snap.Cancelled, (int)snap.Total);
+    }
+
+    /// <summary>
+    /// Phase 7.1: периодический shadow-прогон на последней закрытой свече ВНЕ entry-пути.
+    /// Нужен, когда кандидатов нет сутками и пользу пассивно не измерить. Ордеров не создаёт.
+    /// </summary>
+    private void ProbeShadow()
+    {
+        try
+        {
+            if (EffectiveRole == AiRole.Off) return;
+            foreach (var kv in _lastRequest)
+            {
+                var v = kv.Value;
+                RequestOpinion(kv.Key, v.Candle, v.Hash, v.Indicators, v.News, v.Context);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Периодический shadow-прогон пропущен");
+        }
     }
 
     private static string Key(string symbol, DateTime candleCloseUtc, string configHash) =>
@@ -75,7 +161,7 @@ public sealed class LlmVetoService : IAsyncDisposable
         string? newsContext,
         AiRequestContext context)
     {
-        if (_config.ResolvedRole == AiRole.Off || !_aiModel.IsLoaded || !PromptBuilder.CanBuild(context))
+        if (EffectiveRole == AiRole.Off || !_aiModel.IsLoaded || !PromptBuilder.CanBuild(context))
             return;
 
         var key = Key(symbol, candleCloseUtc, configHash);
@@ -89,6 +175,9 @@ public sealed class LlmVetoService : IAsyncDisposable
                 _verdicts.TryRemove(old.Key, out _);
         }
 
+        // Phase 7.1: последний контекст символа — для периодического shadow-прогона.
+        _lastRequest[symbol] = (candleCloseUtc, configHash, indicators, newsContext, context);
+
         _metrics.RecordLlmOpinionRequest();
         var task = Task.Run(() => RunOpinionAsync(key, symbol, candleCloseUtc, configHash,
             indicators, newsContext, context));
@@ -99,8 +188,21 @@ public sealed class LlmVetoService : IAsyncDisposable
         string key, string symbol, DateTime candleCloseUtc, string configHash,
         Dictionary<string, decimal> indicators, string? newsContext, AiRequestContext context)
     {
-        var role = _config.ResolvedRole;
-        var budget = TimeSpan.FromSeconds(_config.VetoBudgetSeconds);
+        var role = EffectiveRole;
+        // Phase 7: бюджет по ФАКТУ — p90/max наблюдаемых инференсов, включая отменённые.
+        var snap = AiInferenceTelemetry.GetSnapshot();
+        var samples = snap.CancelledSamples + (int)snap.Succeeded;
+        var p90 = Math.Max(snap.CancelledP90Ms, _metrics.GetInferencePercentiles().P90);
+        var max = Math.Max(snap.CancelledMaxMs, _metrics.GetInferencePercentiles().Max);
+        var budgetSeconds = _config.BudgetAutoTune
+            ? LlmRolePolicy.RecommendBudgetSeconds(_config.VetoBudgetSeconds, p90, max, samples,
+                _config.BudgetSafetyFactor, _config.BudgetMaxSeconds)
+            : _config.VetoBudgetSeconds;
+        if (budgetSeconds != _config.VetoBudgetSeconds)
+            TradeLog.Info("AI-BUDGET-AUTOTUNE", symbol,
+                $"budget_s={budgetSeconds} configured_s={_config.VetoBudgetSeconds} p90_ms={p90:F0} max_ms={max:F0} samples={samples} " +
+                "— бюджет приведён к фактической генерации, иначе verdict не получить никогда");
+        var budget = TimeSpan.FromSeconds(budgetSeconds);
         var started = DateTime.UtcNow;
         LlmVetoVerdict verdict;
 
@@ -127,7 +229,7 @@ public sealed class LlmVetoService : IAsyncDisposable
         {
             var latency = (DateTime.UtcNow - started).TotalMilliseconds;
             verdict = new LlmVetoVerdict(symbol, candleCloseUtc, configHash, true,
-                $"таймаут LLM (> {_config.VetoBudgetSeconds}s) — fail-closed veto", latency,
+                $"таймаут LLM (> {budget.TotalSeconds:F0}s) — fail-closed veto", latency,
                 DateTime.UtcNow, false, role.ToString());
             _metrics.RecordLlmOpinionTimeout();
         }
@@ -146,6 +248,9 @@ public sealed class LlmVetoService : IAsyncDisposable
         }
 
         _verdicts[key] = verdict;
+
+        // Phase 7.1: опоздавший veto не теряется молча — отдельный аудит + учёт в тени отклонённых.
+        _ledger.NoteVerdict(symbol, verdict.Veto, verdict.WithinBudget, verdict.LatencyMs, verdict.Reason);
 
         if (!verdict.WithinBudget)
         {
@@ -202,6 +307,7 @@ public sealed class LlmVetoService : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        try { _probeTimer?.Dispose(); _reportTimer?.Dispose(); } catch { /* таймеры уже освобождены */ }
         try { _shutdownCts.Cancel(); }
         catch (ObjectDisposedException) { return; }
         try
