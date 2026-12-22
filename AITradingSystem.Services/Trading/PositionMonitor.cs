@@ -339,32 +339,20 @@ public sealed class PositionMonitor : IAsyncDisposable
                     if (await _orderExecutor.EnsureProtectionAsync(position, ct))
                     {
                         await _positionManager.SavePositionsAsync(ct);
-                    }
-                    else if (FailClosedWithoutProtection && !ExternalAlertNotSell(position))
-                    {
-                        TradeLog.Rejected(position.Symbol, "protection",
-                            "OCO не поставлена: закрываем позицию, чтобы капитал не зависел от живого процесса");
-                        closeReason = "NoExchangeProtection";
-                    }
-                    else if (ExternalAlertNotSell(position))
-                    {
-                        // Phase 1.7: чужой актив не продаётся автоматически при отказе OCO.
-                        TradeLog.Warn("EXTERNAL-PROTECTION-FAILED", position.Symbol,
-                            $"lifecycle={position.Id} OCO не поставлена; policy=AlertNotSell — автоматической продажи нет, нужен оператор",
-                            gateKey: "external-protection-failed:" + position.Symbol);
+                        _protectionFailures[position.Id] = 0;
+                        _unprotected.MarkProtected(position.Id, DateTime.UtcNow);
                     }
                     else
                     {
-                        TradeLog.Warn("PROTECTION-LOCAL-ONLY", position.Symbol,
-                            "биржевой защиты нет, работает только локальный SL (Trading:ClosePositionIfProtectionFails=false)",
-                            gateKey: "protection-local-only:" + position.Symbol);
+                        // Phase 8.3: эскалация по режиму вместо вечного local-only цикла.
+                        closeReason = await HandleProtectionFailureAsync(position, "ensure-protection", ct);
                     }
                 }
 
                 // 3. Трейлинг — cancel/replace биржевой связки; частоту режет сам executor
                 //    (TrailingReplaceMinIntervalSeconds / TrailingReplaceMinStepPercent).
                 if (closeReason is null && (_config.EnableTrailingStop || _config.BreakEvenEnabled))
-                    await TryTrailAsync(position, price, ct);
+                    closeReason = await TryTrailAsync(position, price, ct);
             }
             finally
             {
@@ -389,11 +377,30 @@ public sealed class PositionMonitor : IAsyncDisposable
         }
     }
 
-    private async Task TryTrailAsync(Position position, decimal tickPrice, CancellationToken ct)
+    private async Task<string?> TryTrailAsync(Position position, decimal tickPrice, CancellationToken ct)
     {
         var reference = position.CurrentPrice > 0 ? position.CurrentPrice : tickPrice;
         if (reference <= 0)
-            return;
+            return null;
+
+        // Phase 8.3: трейлинг только после подтверждённой защиты и полного входа.
+        // Живая OCO на бирже сама по себе подтверждение (переживает рестарт без E1-флага).
+        var hasProtection = position.HasExchangeProtection || position.Protection is { IsSimulated: true };
+        var trailGate = ProtectionSafetyPolicy.EvaluateTrailGate(
+            _config.TrailingRequiresProtection, _config.ExchangeProtectionEnabled, _config.PaperTradingMode,
+            position.E1ProtectionConfirmed || hasProtection, hasProtection,
+            _entryInFlightProbe?.Invoke(position.Symbol) ?? false);
+        if (!trailGate.Allowed)
+        {
+            // Логируем только при смене причины — не спамим каждый цикл.
+            if (!_lastTrailGateReason.TryGetValue(position.Id, out var prevReason) || prevReason != trailGate.Reason)
+            {
+                _lastTrailGateReason[position.Id] = trailGate.Reason;
+                TradeLog.Info("TRAILING-GATE", position.Symbol, $"трейлинг отложен: {trailGate.Reason}");
+            }
+            return null;
+        }
+        _lastTrailGateReason.TryRemove(position.Id, out _);
 
         var atr = _atrAccessor?.Invoke(position.Symbol);
         var atrAbsolute = atr is > 0m ? atr.Value : reference * 0.02m; // fallback как в цикле анализа
@@ -420,25 +427,112 @@ public sealed class PositionMonitor : IAsyncDisposable
                 newStopLoss = position.StopLoss;
         }
 
+        // Phase 8.3: не подтягиваем стоп ближе минимальной волатильностной дистанции; только улучшение.
+        var minDistance = ProtectionSafetyPolicy.MinStopDistance(reference, atrAbsolute, 0m,
+            _config.StopMinDistanceAtrMultiplier, _config.StopMinDistanceTicks, _config.StopMinDistancePercent);
+        var clamped = ProtectionSafetyPolicy.ClampTrailingStop(position.Side, position.StopLoss, newStopLoss, reference, minDistance);
+        if (clamped is null)
+            return null;
+        newStopLoss = clamped.Value;
+
         if (!await _orderExecutor.UpdateStopLossAsync(position, newStopLoss, ct))
-            return;
+        {
+            // Phase 8.3: cancel/replace провалился и защита не восстановлена — эскалация в том же цикле.
+            if (_config.ExchangeProtectionEnabled && !_config.PaperTradingMode && !position.HasExchangeProtection)
+                return await HandleProtectionFailureAsync(position, "trailing-replace", ct);
+            return null;
+        }
 
         TradeLog.Info("TRAILING-STOP", position.Symbol,
             $"sl={LogOptions.N(newStopLoss)} protection={position.Protection?.ToString() ?? "локальный SL"}");
 
         // Персистим сразу: подтянутый стоп и id ног должны пережить рестарт (NFR-2.2).
         await _positionManager.SavePositionsAsync(ct);
+        return null;
+    }
+
+    /// <summary>Phase 8.3: отметить unprotected-состояние, опубликовать метрики, алерт по порогу.</summary>
+    private void TrackProtectionExposure(Position position)
+    {
+        var now = DateTime.UtcNow;
+        var protectionRequired = _config.ExchangeProtectionEnabled && !_config.PaperTradingMode;
+        if (protectionRequired && !position.HasExchangeProtection)
+            _unprotected.MarkUnprotected(position.Id, now);
+        else
+            _unprotected.MarkProtected(position.Id, now);
+
+        var snap = _unprotected.SnapshotAt(now);
+        _metrics.RecordProtectionExposure(snap.MissingPositions, snap.MaxCurrentStreakSeconds,
+            snap.TotalUnprotectedSeconds, snap.LongestStreakSeconds);
+
+        if (!protectionRequired || position.HasExchangeProtection)
+            return;
+
+        var streak = _unprotected.CurrentStreakSeconds(position.Id, now);
+        if (streak >= _config.UnprotectedAlertSeconds)
+            TradeLog.Warn("PROTECTION-MISSING", position.Symbol,
+                $"позиция без биржевого стопа {LogOptions.N(streak, "F0")} с (порог {_config.UnprotectedAlertSeconds} с); " +
+                $"mode={ProtectionSafetyPolicy.ResolveFailureMode(_config.ClosePositionIfProtectionFails, _config.ProtectionFailureMode)}",
+                gateKey: "protection-missing:" + position.Id);
+    }
+
+    /// <summary>
+    /// Phase 8.3: эскалация последовательных отказов постановки защиты. EmergencyClose — закрыть
+    /// один раз («нет защиты → нет позиции»); Quarantine — пауза входов символа + алерт; LocalOnly —
+    /// алерт после порога. External AlertNotSell никогда не продаёт чужой актив автоматически.
+    /// Возвращает closeReason для движка или null.
+    /// </summary>
+    private async Task<string?> HandleProtectionFailureAsync(Position position, string context, CancellationToken ct)
+    {
+        var failures = _protectionFailures.AddOrUpdate(position.Id, 1, (_, v) => v + 1);
+        var mode = ProtectionSafetyPolicy.ResolveFailureMode(_config.ClosePositionIfProtectionFails, _config.ProtectionFailureMode);
+        var decision = ProtectionSafetyPolicy.EscalateProtectionFailure(
+            failures, _config.ProtectionFailureEscalationAttempts, mode, ExternalAlertNotSell(position));
+
+        if (_auditProtectionFailure != null)
+            await _auditProtectionFailure(position, $"protection-failure:{context}:{decision.Action}", ct);
+
+        switch (decision.Action)
+        {
+            case ProtectionFailureAction.EmergencyClose:
+                TradeLog.Rejected(position.Symbol, "protection",
+                    "OCO не поставлена: закрываем позицию, чтобы капитал не зависел от живого процесса");
+                return "NoExchangeProtection";
+
+            case ProtectionFailureAction.Quarantine:
+                _pauseSymbolEntries?.Invoke(position.Symbol, TimeSpan.FromMinutes(_config.ProtectionQuarantineMinutes));
+                _metrics.RecordProtectionQuarantine();
+                TradeLog.Warn("PROTECTION-QUARANTINE", position.Symbol,
+                    $"OCO не поставлена ({failures} попыток, {context}): входы по символу на паузе {_config.ProtectionQuarantineMinutes} мин, " +
+                    "локальный SL активен, попытки защиты продолжаются, нужен оператор",
+                    gateKey: "protection-quarantine:" + position.Symbol);
+                if (decision.Escalated) _metrics.RecordProtectionEscalation();
+                return null;
+
+            case ProtectionFailureAction.AlertOperator:
+                if (ExternalAlertNotSell(position))
+                    TradeLog.Warn("EXTERNAL-PROTECTION-FAILED", position.Symbol,
+                        $"lifecycle={position.Id} OCO не поставлена; policy=AlertNotSell — автоматической продажи нет, нужен оператор",
+                        gateKey: "external-protection-failed:" + position.Symbol);
+                else
+                    TradeLog.Warn("PROTECTION-ESCALATION", position.Symbol,
+                        $"биржевой защиты нет ({failures} попыток, {context}): только локальный SL, нужен оператор",
+                        gateKey: "protection-escalation:" + position.Symbol);
+                if (decision.Escalated) _metrics.RecordProtectionEscalation();
+                return null;
+
+            default: // LocalOnly ниже порога
+                TradeLog.Warn("PROTECTION-LOCAL-ONLY", position.Symbol,
+                    "биржевой защиты нет, работает только локальный SL (Trading:ClosePositionIfProtectionFails=false)",
+                    gateKey: "protection-local-only:" + position.Symbol);
+                return null;
+        }
     }
 
     /// <summary>Phase 1.7: у external/Mixed-доли действует отдельная политика отказа защиты.</summary>
     private bool ExternalAlertNotSell(Position position) =>
         position.HasExternalOwnership &&
         _config.ExternalProtectionFailurePolicy == ExternalProtectionFailurePolicy.AlertNotSell;
-
-    private bool FailClosedWithoutProtection =>
-        _config.ClosePositionIfProtectionFails &&
-        _config.ExchangeProtectionEnabled &&
-        !_config.PaperTradingMode;
 
     /// <summary>Повторная попытка поставить OCO не чаще раза в ProtectionRetryIntervalSeconds.</summary>
     private bool ProtectionAttemptDue(string positionId) =>
