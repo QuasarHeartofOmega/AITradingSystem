@@ -76,6 +76,17 @@ public sealed class ExecutionCostTracker : IDisposable
     public bool IsPaused(string symbol) =>
         _pausedUntil.TryGetValue(symbol, out var until) && DateTime.UtcNow < until;
 
+    /// <summary>
+    /// Phase 8.3: внешняя пауза символа (quarantine при отказе биржевой защиты).
+    /// Существующая пауза не сокращается; вход исполнитель уже проверяет через IsPaused.
+    /// </summary>
+    public void PauseSymbol(string symbol, TimeSpan duration)
+    {
+        if (string.IsNullOrEmpty(symbol) || duration <= TimeSpan.Zero) return;
+        var until = DateTime.UtcNow + duration;
+        _pausedUntil.AddOrUpdate(symbol, until, (_, existing) => existing > until ? existing : until);
+    }
+
     private void Tick()
     {
         try

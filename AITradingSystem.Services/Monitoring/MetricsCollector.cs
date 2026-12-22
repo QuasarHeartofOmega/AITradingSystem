@@ -732,6 +732,29 @@ public sealed class MetricsCollector : IRestRateLimitMetrics
         }
     }
 
+    /// <summary>Phase 8.3: позиции без биржевой защиты сейчас (protection_missing) и время без защиты.</summary>
+    public int ProtectionMissingPositions { get; private set; }
+    public double UnprotectedMaxStreakSeconds { get; private set; }
+    public double UnprotectedTotalSeconds { get; private set; }
+    public double UnprotectedLongestStreakSeconds { get; private set; }
+    public long ProtectionQuarantines { get; private set; }
+    public long ProtectionEscalations { get; private set; }
+
+    /// <summary>Phase 8.3: снимок unprotected-экспозиции из PositionMonitor (каждый цикл).</summary>
+    public void RecordProtectionExposure(int missingPositions, double maxCurrentStreakSeconds, double totalUnprotectedSeconds, double longestStreakSeconds)
+    {
+        lock (_lock)
+        {
+            ProtectionMissingPositions = missingPositions;
+            UnprotectedMaxStreakSeconds = maxCurrentStreakSeconds;
+            UnprotectedTotalSeconds = totalUnprotectedSeconds;
+            UnprotectedLongestStreakSeconds = longestStreakSeconds;
+        }
+    }
+
+    public void RecordProtectionQuarantine() { lock (_lock) ProtectionQuarantines++; }
+    public void RecordProtectionEscalation() { lock (_lock) ProtectionEscalations++; }
+
     /// <summary>P1.6: бюджет весов REST — последний/максимальный вес окна и лимит.</summary>
     public int RestUsedWeight { get; private set; }
     public int RestMaxUsedWeight { get; private set; }
@@ -869,6 +892,8 @@ public sealed class MetricsCollector : IRestRateLimitMetrics
                $"cancel audits {CancelAudits} (mismatches {CancelAuditMismatches}, residual {TotalCanceledResidual}), " +
                $"dust closes {DustMarketCloses} (failures {DustCloseFailures}), " +
                $"protection tails {ProtectionTails} (qty {ProtectionTailQuantity}), " +
+               $"protection missing {ProtectionMissingPositions} (unprotected {UnprotectedTotalSeconds:F0}s, max streak {UnprotectedMaxStreakSeconds:F0}s, longest {UnprotectedLongestStreakSeconds:F0}s), " +
+               $"protection quarantines {ProtectionQuarantines}, escalations {ProtectionEscalations}, " +
                $"market-data disconnects {MarketDataDisconnects}, reconnects {MarketDataReconnects}, gaps {MarketDataGaps}, " +
                $"recoveries {MarketDataRecoveries} (attempts {MarketDataRecoveryAttempts}, failures {MarketDataRecoveryFailures}), stale-entry blocks {MarketDataStaleEntryBlocks}, " +
                $"live confirmations {MarketDataLiveConfirmations} (mean ttl {MarketDataMeanTimeToLiveSeconds:F1}s, max {MarketDataMaxTimeToLiveSeconds:F1}s), " +
