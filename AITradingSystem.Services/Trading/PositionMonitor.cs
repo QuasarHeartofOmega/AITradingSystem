@@ -47,6 +47,12 @@ public sealed class PositionMonitor : IAsyncDisposable
     private readonly ConcurrentDictionary<string, DateTime> _lastProcessedTickUtc = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTime> _lastProtectionAttemptUtc = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DateTime> _lastLatencyWarningUtc = new(StringComparer.OrdinalIgnoreCase);
+
+    // Phase 8.3: последовательные отказы защиты, unprotected-экспозиция, дедуп лога шлюза трейлинга.
+    private readonly ConcurrentDictionary<string, int> _protectionFailures = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _lastTrailGateReason = new(StringComparer.Ordinal);
+    private readonly UnprotectedExposureTracker _unprotected = new();
+
     private readonly ConcurrentDictionary<long, Task> _workers = new();
 
     private long _workerSeq;
@@ -58,6 +64,12 @@ public sealed class PositionMonitor : IAsyncDisposable
     private Func<Position, string, decimal?, CancellationToken, Task>? _closePosition;
     private Func<string, OHLCV?>? _candleAccessor;
     private Func<string, decimal?>? _atrAccessor;
+    /// <summary>Phase 8.3: есть ли незавершённый вход по символу (шлюз трейлинга).</summary>
+    private Func<string, bool>? _entryInFlightProbe;
+    /// <summary>Phase 8.3: пауза входов символа в режиме Quarantine (движок → ExecutionCostTracker).</summary>
+    private Action<string, TimeSpan>? _pauseSymbolEntries;
+    /// <summary>Phase 8.3: E1-аудит отказа защиты (движок → E1Runtime.RecordProtectionAsync).</summary>
+    private Func<Position, string, CancellationToken, Task>? _auditProtectionFailure;
 
     private long _checksProcessed;
     private double _maxLatencyMs;
@@ -92,11 +104,17 @@ public sealed class PositionMonitor : IAsyncDisposable
     public void Configure(
         Func<Position, string, decimal?, CancellationToken, Task> closePosition,
         Func<string, OHLCV?> candleAccessor,
-        Func<string, decimal?> atrAccessor)
+        Func<string, decimal?> atrAccessor,
+        Func<string, bool>? entryInFlightProbe = null,
+        Action<string, TimeSpan>? pauseSymbolEntries = null,
+        Func<Position, string, CancellationToken, Task>? auditProtectionFailure = null)
     {
         _closePosition = closePosition ?? throw new ArgumentNullException(nameof(closePosition));
         _candleAccessor = candleAccessor ?? throw new ArgumentNullException(nameof(candleAccessor));
         _atrAccessor = atrAccessor ?? throw new ArgumentNullException(nameof(atrAccessor));
+        _entryInFlightProbe = entryInFlightProbe;
+        _pauseSymbolEntries = pauseSymbolEntries;
+        _auditProtectionFailure = auditProtectionFailure;
     }
 
     // === Приём тиков: вызываются из WebSocket-потока, поэтому только запись в словарь ===
@@ -221,6 +239,7 @@ public sealed class PositionMonitor : IAsyncDisposable
         var now = DateTime.UtcNow;
         var sweep = TimeSpan.FromSeconds(_config.PositionMonitorSweepSeconds);
 
+        var openIds = new List<string>();
         foreach (var position in _positionManager.GetOpenPositions())
         {
             if (ct.IsCancellationRequested)
@@ -228,6 +247,8 @@ public sealed class PositionMonitor : IAsyncDisposable
 
             if (position.NeedsManualDustReview)
                 continue;
+
+            openIds.Add(position.Id);
 
             var hasTick = _ticks.TryGetValue(position.Symbol, out var tick);
             var freshTick = hasTick &&
@@ -255,6 +276,9 @@ public sealed class PositionMonitor : IAsyncDisposable
                 TaskContinuationOptions.ExecuteSynchronously,
                 TaskScheduler.Default);
         }
+
+        // Phase 8.3: закрытые вне монитора позиции больше не учитываются в unprotected-экспозиции.
+        _unprotected.RetainOnly(openIds, now);
     }
 
     private async Task ProcessPositionAsync(Position position, MarketTick tick, bool hasTick, CancellationToken ct)
@@ -288,6 +312,9 @@ public sealed class PositionMonitor : IAsyncDisposable
 
                 if (hasTick)
                     RecordLatency(position.Symbol, tick.UpdatedAtUtc);
+
+                // Phase 8.3: unprotected-экспозиция — позиция без биржевой защиты в live.
+                TrackProtectionExposure(position);
 
                 // 1. SL/TP — по текущему тику (и по экстремумам свечи, если она началась после входа).
                 var candle = _candleAccessor?.Invoke(position.Symbol);
