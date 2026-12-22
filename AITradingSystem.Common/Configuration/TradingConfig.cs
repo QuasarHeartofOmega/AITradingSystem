@@ -169,6 +169,36 @@ public sealed class TradingConfig
     public int ProtectionRetryIntervalSeconds { get; set; } = 15;
 
     /// <summary>
+    /// Phase 8.3: реакция на отказ постановки биржевой защиты в live.
+    /// EmergencyClose — «нет защиты → нет позиции» (дефолт, прежнее поведение);
+    /// Quarantine — входы по символу на паузе + алерт оператору, позиция живёт с локальным SL;
+    /// LocalOnly — только локальный SL (осознанная отладка). ClosePositionIfProtectionFails=false
+    /// принудительно даёт LocalOnly (legacy-совместимость).
+    /// </summary>
+    public ProtectionFailureMode ProtectionFailureMode { get; set; } = ProtectionFailureMode.EmergencyClose;
+
+    /// <summary>Phase 8.3: порог последовательных отказов защиты для эскалации алерта (Quarantine/LocalOnly).</summary>
+    public int ProtectionFailureEscalationAttempts { get; set; } = 3;
+
+    /// <summary>Phase 8.3: длительность паузы входов по символу в режиме Quarantine, минуты.</summary>
+    public int ProtectionQuarantineMinutes { get; set; } = 30;
+
+    /// <summary>Phase 8.3: минимальная ширина стопа в ATR (пол k·ATR). 0 — ATR-пол выключен.</summary>
+    public double StopMinDistanceAtrMultiplier { get; set; } = 1.0;
+
+    /// <summary>Phase 8.3: минимальная ширина стопа в тиках (tick-коридор). 0 — выключен.</summary>
+    public int StopMinDistanceTicks { get; set; } = 5;
+
+    /// <summary>Phase 8.3: минимальная ширина стопа в процентах от цены (0.2 = 0.2%). 0 — выключен.</summary>
+    public decimal StopMinDistancePercent { get; set; } = 0.2m;
+
+    /// <summary>Phase 8.3: трейлинг только после подтверждённой OCO и полного входа (шлюз).</summary>
+    public bool TrailingRequiresProtection { get; set; } = true;
+
+    /// <summary>Phase 8.3: порог непрерывного времени без биржевой защиты для алерта PROTECTION-MISSING, секунды.</summary>
+    public int UnprotectedAlertSeconds { get; set; } = 60;
+
+    /// <summary>
     /// P0.3: сколько операций исполнения одновременно отправлять на биржу.
     /// По символу всегда не более одной; приоритет защиты/закрытия выше входа.
     /// </summary>
@@ -832,6 +862,33 @@ public sealed class TradingConfig
         if (ProtectionRetryIntervalSeconds < 1 || ProtectionRetryIntervalSeconds > 600)
             throw new InvalidOperationException(
                 $"ProtectionRetryIntervalSeconds должен быть в диапазоне [1; 600]. Текущее: {ProtectionRetryIntervalSeconds}");
+
+        if (!Enum.IsDefined(typeof(ProtectionFailureMode), ProtectionFailureMode))
+            throw new InvalidOperationException($"ProtectionFailureMode имеет недопустимое значение: {ProtectionFailureMode}");
+
+        if (ProtectionFailureEscalationAttempts < 1 || ProtectionFailureEscalationAttempts > 100)
+            throw new InvalidOperationException(
+                $"ProtectionFailureEscalationAttempts должен быть в диапазоне [1; 100]. Текущее: {ProtectionFailureEscalationAttempts}");
+
+        if (ProtectionQuarantineMinutes < 1 || ProtectionQuarantineMinutes > 1440)
+            throw new InvalidOperationException(
+                $"ProtectionQuarantineMinutes должен быть в диапазоне [1; 1440]. Текущее: {ProtectionQuarantineMinutes}");
+
+        if (StopMinDistanceAtrMultiplier < 0 || StopMinDistanceAtrMultiplier > 10)
+            throw new InvalidOperationException(
+                $"StopMinDistanceAtrMultiplier должен быть в диапазоне [0; 10]. Текущее: {StopMinDistanceAtrMultiplier}");
+
+        if (StopMinDistanceTicks < 0 || StopMinDistanceTicks > 1000)
+            throw new InvalidOperationException(
+                $"StopMinDistanceTicks должен быть в диапазоне [0; 1000]. Текущее: {StopMinDistanceTicks}");
+
+        if (StopMinDistancePercent < 0m || StopMinDistancePercent > 10m)
+            throw new InvalidOperationException(
+                $"StopMinDistancePercent должен быть в диапазоне [0; 10]. Текущее: {StopMinDistancePercent}");
+
+        if (UnprotectedAlertSeconds < 5 || UnprotectedAlertSeconds > 3600)
+            throw new InvalidOperationException(
+                $"UnprotectedAlertSeconds должен быть в диапазоне [5; 3600]. Текущее: {UnprotectedAlertSeconds}");
 
         if (ExecutionQueueMaxParallel < 1 || ExecutionQueueMaxParallel > 8)
             throw new InvalidOperationException(

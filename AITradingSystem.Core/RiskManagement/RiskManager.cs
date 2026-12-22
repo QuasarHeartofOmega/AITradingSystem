@@ -41,7 +41,13 @@ public sealed class RiskManager
     /// </summary>
     public decimal CalculateStopLoss(OrderSide side, decimal entryPrice, decimal atr)
     {
-        var distance = atr * (decimal)_config.StopLossAtrMultiplier;
+        // Phase 8.3: минимальная ширина ≥ max(k·ATR, k·tick, %·price) — ATR≈0 на прогреве
+        // больше не вырождает стоп в цену входа (DASH 27.11: стоп снят шумом).
+        // Tick-коридор здесь недоступен (tick=0); он применяется в исполнителе через StopGapPolicy.
+        var distance = Math.Max(
+            atr * (decimal)_config.StopLossAtrMultiplier,
+            ProtectionSafetyPolicy.MinStopDistance(entryPrice, atr, 0m,
+                _config.StopMinDistanceAtrMultiplier, _config.StopMinDistanceTicks, _config.StopMinDistancePercent));
         return side == OrderSide.Buy
             ? entryPrice - distance
             : entryPrice + distance;
@@ -91,7 +97,11 @@ public sealed class RiskManager
     /// </summary>
     public decimal CalculateTrailingStop(OrderSide side, decimal currentPrice, decimal atr)
     {
-        var distance = atr * (decimal)_config.TrailingStopAtrMultiplier;
+        // Phase 8.3: трейлинг не подтягивает стоп ближе минимальной волатильностной дистанции.
+        var distance = Math.Max(
+            atr * (decimal)_config.TrailingStopAtrMultiplier,
+            ProtectionSafetyPolicy.MinStopDistance(currentPrice, atr, 0m,
+                _config.StopMinDistanceAtrMultiplier, _config.StopMinDistanceTicks, _config.StopMinDistancePercent));
         return side == OrderSide.Buy
             ? currentPrice - distance
             : currentPrice + distance;
