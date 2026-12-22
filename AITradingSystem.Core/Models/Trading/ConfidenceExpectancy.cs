@@ -79,6 +79,8 @@ public sealed class ConfidenceExpectancyReport
 
     /// <summary>Сделки с уверенностью, но без начального риска (нечем нормировать R).</summary>
     public int NoRiskTrades { get; init; }
+    /// <summary>Phase 8.3: сделки без подтверждённой OCO (включая старую историю без поля) — исключены.</summary>
+    public int UnconfirmedProtectionTrades { get; init; }
 
     /// <summary>Сделки, реально участвующие в подборе.</summary>
     public int EvaluatedTrades { get; init; }
@@ -133,12 +135,15 @@ public static class ConfidenceExpectancyAnalyzer
         var labeled = new List<TradeRecord>();
         var unlabeled = 0;
         var noRisk = 0;
+        var unconfirmedProtection = 0;
 
         foreach (var trade in all)
         {
             if (trade is null) continue;
             if (!trade.HasConfidenceLabel) { unlabeled++; continue; }
             if (trade.RiskQuote <= 0m) { noRisk++; continue; }
+            // Phase 8.3: вход без подтверждённой OCO не считается состоявшимся для статистики.
+            if (trade.ProtectionConfirmed != true) { unconfirmedProtection++; continue; }
             labeled.Add(trade);
         }
 
@@ -151,15 +156,15 @@ public static class ConfidenceExpectancyAnalyzer
         var current = Evaluate(labeled, Math.Clamp(opt.CurrentThreshold, 0m, 1m), opt.MinBucketTrades);
 
         if (all.Count == 0)
-            return Report(all.Count, labeled.Count, unlabeled, noRisk, buckets, sweep, current, null,
+            return Report(all.Count, labeled.Count, unlabeled, noRisk, unconfirmedProtection, buckets, sweep, current, null,
                 "история сделок пуста — порог остаётся прежним");
 
         if (labeled.Count == 0)
-            return Report(all.Count, labeled.Count, unlabeled, noRisk, buckets, sweep, current, null,
-                $"нет сделок с записанной уверенностью и начальным риском (без метки {unlabeled}, без риска {noRisk}) — порог остаётся прежним");
+            return Report(all.Count, labeled.Count, unlabeled, noRisk, unconfirmedProtection, buckets, sweep, current, null,
+                $"нет сделок с записанной уверенностью, риском и подтверждённой OCO (без метки {unlabeled}, без риска {noRisk}, без защиты {unconfirmedProtection}) — порог остаётся прежним");
 
         if (labeled.Count < opt.MinTrades)
-            return Report(all.Count, labeled.Count, unlabeled, noRisk, buckets, sweep, current, null,
+            return Report(all.Count, labeled.Count, unlabeled, noRisk, unconfirmedProtection, buckets, sweep, current, null,
                 $"пригодных сделок {labeled.Count} < минимума {opt.MinTrades} — порог остаётся прежним");
 
         ConfidenceExpectancyPoint? best = null;
@@ -172,14 +177,14 @@ public static class ConfidenceExpectancyAnalyzer
         }
 
         if (best is null)
-            return Report(all.Count, labeled.Count, unlabeled, noRisk, buckets, sweep, current, null,
+            return Report(all.Count, labeled.Count, unlabeled, noRisk, unconfirmedProtection, buckets, sweep, current, null,
                 $"нет порога в [{floor:0.##}; {ceiling:0.##}] с положительной expectancy и выборкой ≥ {opt.MinBucketTrades} — порог остаётся прежним");
 
         var reason = string.Format(CultureInfo.InvariantCulture,
             "максимум expectancy {0:0.###}R на пороге {1:0.##} ({2} сделок, win {3:P0}); действующий порог {4:0.##} даёт {5:0.###}R",
             best.ExpectancyR, best.Boundary, best.Trades, best.WinRate, opt.CurrentThreshold, current.ExpectancyR);
 
-        return Report(all.Count, labeled.Count, unlabeled, noRisk, buckets, sweep, current, best, reason);
+        return Report(all.Count, labeled.Count, unlabeled, noRisk, unconfirmedProtection, buckets, sweep, current, best, reason);
     }
 
     /// <summary>Статистика «хвоста» сделок с уверенностью ≥ порога (публично — для тестов и инструмента).</summary>
@@ -191,6 +196,7 @@ public static class ConfidenceExpectancyAnalyzer
         {
             if (trade is null) continue;
             if (!trade.HasConfidenceLabel || trade.RiskQuote <= 0m) continue;
+            if (trade.ProtectionConfirmed != true) continue; // Phase 8.3: только подтверждённая OCO
             if (trade.SignalConfidence >= threshold) selected.Add(trade);
         }
 
@@ -198,7 +204,7 @@ public static class ConfidenceExpectancyAnalyzer
     }
 
     private static ConfidenceExpectancyReport Report(
-        int total, int evaluated, int unlabeled, int noRisk,
+        int total, int evaluated, int unlabeled, int noRisk, int unconfirmedProtection,
         IReadOnlyList<ConfidenceExpectancyPoint> buckets,
         IReadOnlyList<ConfidenceExpectancyPoint> sweep,
         ConfidenceExpectancyPoint current,
@@ -209,6 +215,7 @@ public static class ConfidenceExpectancyAnalyzer
             LabeledTrades = evaluated + noRisk,
             UnlabeledTrades = unlabeled,
             NoRiskTrades = noRisk,
+            UnconfirmedProtectionTrades = unconfirmedProtection,
             EvaluatedTrades = evaluated,
             Buckets = buckets,
             Sweep = sweep,

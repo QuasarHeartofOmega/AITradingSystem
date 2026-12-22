@@ -59,6 +59,13 @@ public sealed class TradeRecord
     /// <summary>Сделка пригодна для валидации весов скоринга (фичи записаны).</summary>
     public bool HasScoreFeatures => ScoreFeatures is { Count: > 0 };
 
+    /// <summary>
+    /// Phase 8.3: вход считается состоявшимся для статистики только после подтверждённой OCO.
+    /// true — защита подтверждена (биржевая OCO / симуляция paper / защитный филл);
+    /// false — защиты не было; null — старая история без поля (в подборе порога не участвует).
+    /// </summary>
+    public bool? ProtectionConfirmed { get; set; }
+
     /// <summary>Сделка пригодна для подбора порога по уверенности (метка есть).</summary>
     public bool HasConfidenceLabel => SignalConfidence > 0m;
 
