@@ -208,6 +208,12 @@ python tools/collect_soak.py --runtime "C:/path/to/runtime" --out soak-20261202.
 | `EXTERNAL-BALANCE-DELTA` | Phase 1.7: биржевой total изменился сверх изменения доли бота — ручная докупка/продажа; `observed`/`exchange`/`delta`. |
 | `EXTERNAL-MANUAL-EXIT` | Phase 1.7: ручная продажа применена к позиции (`ExternalManualExit`), без повторного sell-order; partial пишет остаток и разделение external/bot. |
 | `EXTERNAL-PROTECTION-FAILED` | Phase 1.7: OCO для external/Mixed-позиции не встала, политика `AlertNotSell` — автоматической продажи чужого актива нет, нужен оператор. |
+| `PROTECTION-QUARANTINE` | Phase 8.3: OCO не поставлена, режим Quarantine — входы по символу на паузе (`ProtectionQuarantineMinutes`), локальный SL активен, нужен оператор. |
+| `PROTECTION-ESCALATION` | Phase 8.3: последовательные отказы защиты достигли порога (`ProtectionFailureEscalationAttempts`) в LocalOnly — алерт оператору без автопродажи. |
+| `PROTECTION-MISSING` | Phase 8.3: позиция без биржевого стопа дольше `UnprotectedAlertSeconds` — метрики `unprotected_seconds`/`protection_missing`. |
+| `TRAILING-GATE` | Phase 8.3: трейлинг отложен до подтверждённой OCO/полного входа (причина в детали). |
+| `STOP-GAP-BUFFER` | Phase 8.3: лимитный буфер стоп-ноги расширен до требования гэп-политики. |
+| `STOP-GAP` / `STOP-GAP-REJECT` | Phase 8.3: stop-limit небезопасен на гэпе (буфер > 5% / рынок за лимитом) — защита не ставится, эскалация. |
 | `EXTERNAL-RELEASED` | Phase 1.7: оператор забрал остаток себе (Release) — защита бота снята, продажи не было, kill-switch остаток не закроет. |
 | `EXTERNAL-KILLSWITCH` | Phase 1.7: при взведении kill-switch — сколько external-долей закрывается вместе с ботом (`adopted_external`) и сколько остаётся у оператора (`unadopted`). |
 | `EXTERNAL-RECON-FAIL` | Phase 1.7: круг external-реконсиляции упал; входы по символу это не разблокирует, остаток остаётся непареным. |
