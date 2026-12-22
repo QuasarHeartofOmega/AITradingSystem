@@ -145,8 +145,8 @@ public sealed class ConfidenceThresholdTuner : IAsyncDisposable
             _metrics.RecordConfidenceTune(report, active, applied, DateTime.UtcNow);
 
             TradeLog.Decision("PORTFOLIO", "CONFIDENCE-TUNE", string.Format(CultureInfo.InvariantCulture,
-                "сделок {0} (пригодных {1}, без метки {2}, без риска {3}), текущий порог {4:0.##} → {5:0.###}R, рекомендация {6}, auto={7}, применено={8}: {9}",
-                report.TotalTrades, report.EvaluatedTrades, report.UnlabeledTrades, report.NoRiskTrades,
+                "сделок {0} (пригодных {1}, без метки {2}, без риска {3}, без защиты {4}), текущий порог {5:0.##} → {6:0.###}R, рекомендация {7}, auto={8}, применено={9}: {10}",
+                report.TotalTrades, report.EvaluatedTrades, report.UnlabeledTrades, report.NoRiskTrades, report.UnconfirmedProtectionTrades,
                 current, report.Current?.ExpectancyR ?? 0m,
                 report.HasRecommendation ? report.RecommendedThreshold!.Value.ToString("0.##", CultureInfo.InvariantCulture) : "нет",
                 ai.MinConfidenceAutoTuneEnabled, applied, report.Reason));

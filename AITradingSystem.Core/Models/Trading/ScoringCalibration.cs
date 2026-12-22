@@ -127,6 +127,9 @@ public sealed class ScoringCalibrationReport
     /// <summary>Сделки с меткой, но без начального риска — нечем нормировать R.</summary>
     public int NoRiskTrades { get; init; }
 
+    /// <summary>Phase 8.3: сделки без подтверждённой OCO (включая старую историю) — исключены.</summary>
+    public int UnconfirmedProtectionTrades { get; init; }
+
     /// <summary>Сделки с меткой уверенности и риском — ось reliability diagram.</summary>
     public int EvaluatedTrades { get; init; }
 
@@ -197,11 +200,14 @@ public static class ScoringCalibrationAnalyzer
         var evaluated = new List<TradeRecord>();
         var unlabeled = 0;
         var noRisk = 0;
+        var unconfirmedProtection = 0;
         foreach (var trade in all)
         {
             if (trade is null) continue;
             if (!trade.HasConfidenceLabel) { unlabeled++; continue; }
             if (trade.RiskQuote <= 0m) { noRisk++; continue; }
+            // Phase 8.3: вход без подтверждённой OCO не считается состоявшимся для статистики.
+            if (trade.ProtectionConfirmed != true) { unconfirmedProtection++; continue; }
             evaluated.Add(trade);
         }
 
@@ -261,6 +267,7 @@ public static class ScoringCalibrationAnalyzer
             TotalTrades = all.Count,
             UnlabeledTrades = unlabeled,
             NoRiskTrades = noRisk,
+            UnconfirmedProtectionTrades = unconfirmedProtection,
             EvaluatedTrades = evaluated.Count,
             FeatureTrades = features.Count,
             NoFeatureTrades = evaluated.Count - features.Count,
