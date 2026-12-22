@@ -57,6 +57,12 @@ public sealed class OrderExecutor : IOrderExecutor, IDisposable
     private readonly Dictionary<string, DateTime> _lastProtectionReplace = new(StringComparer.Ordinal);
     private readonly object _protectionLock = new();
 
+    /// <summary>Phase 8.3: текущая ATR символа для буфера гэпа stop-limit (движок отдаёт; null = прогрев).</summary>
+    private Func<string, decimal?>? _atrAccessor;
+
+    /// <summary>Phase 8.3: подключить источник ATR (GetAtrAbsolute движка). Вызывается до начала работы.</summary>
+    public void SetAtrAccessor(Func<string, decimal?> accessor) => _atrAccessor = accessor;
+
     public OrderExecutor(
         IBinanceRestClient binanceClient,
         TradingConfig tradingConfig,
@@ -839,6 +845,9 @@ public sealed class OrderExecutor : IOrderExecutor, IDisposable
             position.SetProtection(null);
             TradeLog.Rejected(position.Symbol, "protection",
                 "cancel/replace не удался и прежняя защита не восстановлена — позиция БЕЗ биржевого стопа");
+            // Phase 8.3: отказ фиксируется в E1; эскалацию (закрытие/quarantine) выполняет
+            // PositionMonitor в том же цикле — без «цикла без стопа».
+            if (_e1 != null) await _e1.RecordProtectionAsync(position, "trailing-replace-restore-failed", false, ct);
         }
 
         return false;
@@ -941,12 +950,44 @@ public sealed class OrderExecutor : IOrderExecutor, IDisposable
             }
         }
 
+        // Phase 8.3: гэп через stop-limit — лимитная цена должна быть достаточно далеко от
+        // триггера, иначе стоп сработает, а лимит не нальётся («защита, которая выглядит работающей»).
+        // Буфер расширяется до требования StopGapPolicy; выше потолка 5% — защита не ставится.
+        var tickSize = info?.TickSize ?? 0m;
+        var atrAbsolute = _atrAccessor?.Invoke(position.Symbol) ?? 0m;
+        var limitSlippage = _tradingConfig.ProtectionLimitSlippage;
+        if (stopLoss > 0m)
+        {
+            var requiredBuffer = StopGapPolicy.MinDistanceFromMarket(referencePrice, atrAbsolute, tickSize);
+            var (resolvedSlippage, reachable, requiredSlippage) =
+                ProtectionSafetyPolicy.ResolveLimitSlippage(limitSlippage, requiredBuffer, stopLoss);
+            if (!reachable)
+            {
+                TradeLog.Rejected(position.Symbol, "protection",
+                    $"STOP-GAP: требуемый лимитный буфер {LogOptions.N(requiredSlippage)} > потолок 5% — stop-limit небезопасен, защита не ставится");
+                return null;
+            }
+            if (resolvedSlippage > limitSlippage)
+                TradeLog.Decision(position.Symbol, "STOP-GAP-BUFFER",
+                    $"лимитный буфер расширен {LogOptions.N(limitSlippage)} → {LogOptions.N(resolvedSlippage)} (required={LogOptions.N(requiredBuffer)}, atr={LogOptions.N(atrAbsolute)})");
+            limitSlippage = resolvedSlippage;
+        }
+
         if (!ProtectiveOrderPricing.TryBuild(
                 position.Side, protectionQuantity, stopLoss, position.TakeProfit, referencePrice,
-                info?.TickSize ?? 0m, info?.StepSize ?? 0m, info?.MinQty ?? 0m, info?.MinNotional ?? 0m,
-                _tradingConfig.ProtectionLimitSlippage, out var prices, out var error) || prices == null)
+                tickSize, info?.StepSize ?? 0m, info?.MinQty ?? 0m, info?.MinNotional ?? 0m,
+                limitSlippage, out var prices, out var error) || prices == null)
         {
             TradeLog.Rejected(position.Symbol, "protection", error ?? "не удалось рассчитать цены защитных ног");
+            return null;
+        }
+
+        // Phase 8.3: финальная проверка гэпа — рынок уже за лимитом / буфер недостаточен.
+        var gap = StopGapPolicy.Evaluate(prices.StopTrigger, prices.StopLimit, referencePrice,
+            position.Side, tickSize, atrAbsolute);
+        if (gap.IsGapped)
+        {
+            TradeLog.Rejected(position.Symbol, "protection", "STOP-GAP-REJECT: " + gap.Describe());
             return null;
         }
 
