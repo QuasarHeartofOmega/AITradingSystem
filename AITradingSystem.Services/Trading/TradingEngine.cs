@@ -340,6 +340,8 @@ public sealed class TradingEngine : IAsyncDisposable
             // Колбэки применения филлов/подхвата сирот регистрируются до старта контура.
             // Phase 8.2: трекер издержек исполнения —.mid берётся из последней свечи символа.
             _orderExecutor.CostTracker = _executionCosts;
+            // Phase 8.3: ATR для буфера гэпа stop-limit в исполнителе.
+            _orderExecutor.SetAtrAccessor(GetAtrAbsolute);
             _executionCosts.Configure(sym => GetCurrentCandle(sym)?.Close);
 
             // Blocker 10: recon распознаёт свои ордера ещё и по durable BotOrderIds external-леджера.
@@ -482,7 +484,12 @@ public sealed class TradingEngine : IAsyncDisposable
             _positionMonitor.Configure(
                 (position, reason, exitPrice, token) => ClosePositionAsync(position, reason, token, exitPrice),
                 GetCurrentCandle,
-                GetAtrAbsolute);
+                GetAtrAbsolute,
+                // Phase 8.3: шлюз трейлинга (незавершённый вход), quarantine-пауза входов, E1-аудит отказа защиты.
+                entryInFlightProbe: symbol => _executionQueue.ActiveEntries.Snapshot()
+                    .Any(e => string.Equals(e.Symbol, symbol, StringComparison.OrdinalIgnoreCase) && !e.IsTerminal && !e.LifecycleCompleted),
+                pauseSymbolEntries: (symbol, duration) => _executionCosts.PauseSymbol(symbol, duration),
+                auditProtectionFailure: (position, resolution, token) => _e1.RecordProtectionAsync(position, resolution, false, token));
             _positionMonitor.Start(_cts.Token);
 
             // Запуск основного цикла (только входы и пересмотр позиции моделью)
@@ -1435,13 +1442,24 @@ public sealed class TradingEngine : IAsyncDisposable
         // Вне шлюза: ClosePositionAsync берёт его сам.
         if (protectionFailed)
         {
-            if (!_config.Trading.ClosePositionIfProtectionFails ||
-                !_config.Trading.ExchangeProtectionEnabled ||
-                _config.Trading.PaperTradingMode)
+            // Phase 8.3: реакция по режиму — EmergencyClose / Quarantine / LocalOnly.
+            var failureMode = ProtectionSafetyPolicy.ResolveFailureMode(
+                _config.Trading.ClosePositionIfProtectionFails, _config.Trading.ProtectionFailureMode);
+            if (!_config.Trading.ExchangeProtectionEnabled || _config.Trading.PaperTradingMode ||
+                failureMode == ProtectionFailureMode.LocalOnly)
             {
                 TradeLog.Warn("PROTECTION-LOCAL-ONLY", symbol,
                     "биржевой защиты нет, работает только локальный SL (Trading:ClosePositionIfProtectionFails=false)",
                     gateKey: "protection-local-only:" + symbol);
+            }
+            else if (failureMode == ProtectionFailureMode.Quarantine)
+            {
+                _executionCosts.PauseSymbol(symbol, TimeSpan.FromMinutes(_config.Trading.ProtectionQuarantineMinutes));
+                _metrics.RecordProtectionQuarantine();
+                await _e1.RecordProtectionAsync(position, "protection-failure:entry:Quarantine", false, ct);
+                TradeLog.Warn("PROTECTION-QUARANTINE", symbol,
+                    $"OCO не поставлена при входе: входы по символу на паузе {_config.Trading.ProtectionQuarantineMinutes} мин, локальный SL активен, нужен оператор",
+                    gateKey: "protection-quarantine:" + symbol);
             }
             else
             {
@@ -2071,7 +2089,9 @@ public sealed class TradingEngine : IAsyncDisposable
             ConfidenceSource = position.ConfidenceSource,
             // P2.6: фичи скоринга и направление входа — в историю для валидации весов.
             ScoreFeatures = position.ScoreFeatures,
-            EngineDirection = position.EngineDirection
+            EngineDirection = position.EngineDirection,
+            // Phase 8.3: вход считается состоявшимся для статистики только с подтверждённой OCO.
+            ProtectionConfirmed = position.E1ProtectionConfirmed
         };
 
         await _tradeHistory.SaveTradeAsync(trade, ct);
@@ -2332,7 +2352,9 @@ public sealed class TradingEngine : IAsyncDisposable
                 ConfidenceSource = live.ConfidenceSource,
                 // P2.6: биржевой филл — те же фичи скоринга и направление входа.
                 ScoreFeatures = live.ScoreFeatures,
-                EngineDirection = live.EngineDirection
+                EngineDirection = live.EngineDirection,
+                // Phase 8.3: защитный филл биржи сам по себе подтверждает, что OCO была.
+                ProtectionConfirmed = live.E1ProtectionConfirmed || e1Role == FillRole.ProtectiveExit
             };
 
             await _tradeHistory.SaveTradeAsync(trade, ct);
@@ -2619,7 +2641,9 @@ public sealed class TradingEngine : IAsyncDisposable
                 SignalConfidence = live.SignalConfidence, ModelConfidence = live.ModelConfidence,
                 EngineConfidence = live.EngineConfidence, ConfidenceSource = live.ConfidenceSource,
                 ScoreFeatures = live.ScoreFeatures, EngineDirection = live.EngineDirection,
-                PositionSource = live.Source.ToString(), EntryBasis = live.EntryBasis
+                PositionSource = live.Source.ToString(), EntryBasis = live.EntryBasis,
+                // Phase 8.3: external/manual exit — подтверждение защиты по флагу lifecycle.
+                ProtectionConfirmed = live.E1ProtectionConfirmed
             };
             await _tradeHistory.SaveTradeAsync(trade, ct);
             _portfolioRisk.RecordClosedTrade(trade);
